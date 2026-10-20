@@ -149,12 +149,14 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
             Assert.True(ids.Contains(expectedId), $"readiness receipt is missing item '{expectedId}'");
         }
 
-        // Every item carries status and a timestamp; reason/action are omitted
-        // when null (ready items carry no remediation hint).
+        // Every item carries status, a timestamp and the reason code clients word it from;
+        // reason/action are omitted when null (ready items carry no remediation hint).
         foreach (var item in itemList)
         {
             Assert.True(item.TryGetProperty("status", out _));
             Assert.True(item.TryGetProperty("checked_at", out _));
+            Assert.True(item.TryGetProperty("reason_code", out var code) && code.ValueKind == JsonValueKind.String,
+                $"readiness item '{item.GetProperty("id").GetString()}' has no reason_code");
         }
 
         var database = itemList.Single(item => item.GetProperty("id").GetString() == "database");
@@ -244,7 +246,7 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
         }
     }
 
-    private sealed class ToolLayerReadinessFactory : WebApplicationFactory<Program>
+    private sealed class ToolLayerReadinessFactory : IsolatedApiFactory
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "tinadec-tool-readiness-tests", Guid.NewGuid().ToString("N"));
 
@@ -259,9 +261,8 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
         public string WorkspaceRoot { get; }
         public WorkspaceBoundToolRegistry Registry { get; }
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting(WebHostDefaults.EnvironmentKey, "Testing");
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["TinadecPersistence:Sqlite:DatabasePath"] = Path.Combine(_root, "tinadec.db"),
@@ -309,15 +310,14 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
     }
 }
 
-public sealed class ApiEndpointFactory : WebApplicationFactory<Program>
+public sealed class ApiEndpointFactory : IsolatedApiFactory
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "tinadec-api-tests", Guid.NewGuid().ToString("N"));
 
     public ApiEndpointFactory() => Directory.CreateDirectory(_root);
 
-    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder)
     {
-        builder.UseSetting(WebHostDefaults.EnvironmentKey, "Testing");
         builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["TinadecPersistence:Sqlite:DatabasePath"] = Path.Combine(_root, "tinadec.db"),

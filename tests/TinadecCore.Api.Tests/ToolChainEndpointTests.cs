@@ -55,6 +55,67 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// A call the policy parks returned before the dispatcher announced it, so the event
+    /// log had no <c>tool.execution.requested</c> line for exactly the calls waiting on a
+    /// person. The feed now reads that line for its sentence data; pin that it exists while
+    /// the call is parked, carries the evidence projection (not the bytes), and that the
+    /// timeline filters by run.
+    /// </summary>
+    [RequiresTinadecToolsFact]
+    public async Task ParkedWriteCall_IsAnnouncedWithSentenceData_AndTheTimelineFiltersByRun()
+    {
+        var workspace = Path.Combine(_root, "workspace");
+        Directory.CreateDirectory(workspace);
+        var script = new ToolScriptedClient()
+            .WhenPlanner("[{\"task_key\":\"write-probe\",\"title\":\"写探针文件\",\"description\":\"创建 probe.txt\",\"success_criteria\":[\"文件存在\"],\"dependencies\":[],\"required_capabilities\":[\"tool.file\"],\"required_tools\":[\"write_file\"],\"priority\":1,\"risk\":\"low\"}]")
+            .WhenSupervisor("{\"decision\":\"pass\",\"reasons\":[\"ok\"],\"revise_task_indexes\":[]}")
+            .WhenMeeting("文件已写入。");
+
+        _factory = new ToolChainFactory(_root, script);
+        var client = _factory.CreateClient();
+        var packDetail = await InstallToolChainPackAsync(client);
+        var project = await (await client.PostAsJsonAsync("/api/v1/projects", new { name = "Tool project", path = workspace })).Content.ReadFromJsonAsync<JsonElement>();
+        var session = await (await client.PostAsJsonAsync("/api/v1/sessions", new
+        {
+            project_id = project.GetProperty("id").GetGuid(),
+            title = "Tool session",
+            mode_version_id = ToolChainPackModeVersionId(packDetail, "default-mode")
+        })).Content.ReadFromJsonAsync<JsonElement>();
+        var sessionId = session.GetProperty("id").GetGuid();
+
+        var active = StartStreamingInvoke(client, sessionId, new { content = "写一个文件", client_message_id = "tool-park-1" });
+        var ack = await active.Acknowledgement.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+        var runId = ack.GetProperty("run_id").GetGuid();
+        await WaitForPendingApprovalAsync(client, sessionId, runId, TimeSpan.FromSeconds(45));
+
+        var runTimeline = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?run_id={runId}");
+        var parked = Assert.Single(runTimeline!, item => item.GetProperty("tool_id").GetString() == "write_file");
+        Assert.Equal("waiting_approval", parked.GetProperty("status").GetString());
+        Assert.Equal("tool.execution.requested", parked.GetProperty("event_types")[0].GetString());
+        Assert.EndsWith("probe.txt", parked.GetProperty("resource_path").GetString(), StringComparison.Ordinal);
+        Assert.Contains("probe.txt", parked.GetProperty("arguments_summary").GetString(), StringComparison.Ordinal);
+        // write_file names no search term; null fields are omitted on the wire.
+        Assert.False(parked.TryGetProperty("query", out _));
+        Assert.True(Guid.TryParse(parked.GetProperty("task_id").GetString(), out _));
+        Assert.True(Guid.TryParse(parked.GetProperty("agent_instance_id").GetString(), out _));
+        Assert.DoesNotContain("hello", parked.GetRawText(), StringComparison.Ordinal);
+
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?run_id={Guid.NewGuid()}"))!);
+        Assert.Equal(runTimeline!.Length, (await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?runId={runId}"))!.Length);
+        Assert.Single((await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?limit=1"))!);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/v1/sessions/{sessionId}/tool-executions?run_id=nope")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/v1/sessions/{sessionId}/tool-executions?limit=0")).StatusCode);
+
+        // A parked call is not terminal: evidence yes, preview not yet.
+        var preview = await client.GetFromJsonAsync<JsonElement>($"/api/v1/tool-executions/{parked.GetProperty("id").GetString()}/preview");
+        Assert.Equal(JsonValueKind.Null, preview.GetProperty("preview").ValueKind);
+        Assert.Contains("probe.txt", preview.GetProperty("arguments").GetRawText(), StringComparison.Ordinal);
+        Assert.DoesNotContain("hello", preview.GetRawText(), StringComparison.Ordinal);
+
+        await client.PostAsJsonAsync($"/api/v1/runs/{runId}/control", new { action = "cancel" });
+    }
+
     [RequiresTinadecToolsFact]
     public async Task WorkerWriteFile_RequestsApproval_ApprovedThenExecuted_RunCompletes()
     {
@@ -126,8 +187,10 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         {
             var orchestrationState = await client.GetStringAsync($"/api/v1/runs/{runId}/orchestration");
             var executionState = await client.GetStringAsync($"/api/v1/sessions/{sessionId}/tool-executions");
+            // What the tool itself answered — an embedded failure is otherwise just "completed".
+            var resultPreview = await client.GetStringAsync($"/api/v1/tool-executions/{executionId}/preview");
             throw new TimeoutException(
-                $"Run {runId} did not complete after approval.\nOrchestration: {orchestrationState}\nToolExecutions: {executionState}",
+                $"Run {runId} did not complete after approval.\nOrchestration: {orchestrationState}\nToolExecutions: {executionState}\nResultPreview: {resultPreview}",
                 ex);
         }
         var done = Assert.Single(chunks, chunk => KindOf(chunk) == "done");
@@ -148,6 +211,40 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         Assert.Contains("approval.requested", timelineEventTypes);
         Assert.Contains("governance.permission_decided", timelineEventTypes);
         Assert.Contains("tool.execution.completed", timelineEventTypes);
+
+        // The feed renders the row as a sentence: it gets the approval evidence projection
+        // (the target, never the bytes written) plus the task and agent that made the call.
+        Assert.EndsWith("probe.txt", writeExecution.GetProperty("resource_path").GetString(), StringComparison.Ordinal);
+        Assert.Contains("probe.txt", writeExecution.GetProperty("arguments_summary").GetString(), StringComparison.Ordinal);
+        Assert.True(Guid.TryParse(writeExecution.GetProperty("task_id").GetString(), out _));
+        Assert.True(Guid.TryParse(writeExecution.GetProperty("agent_instance_id").GetString(), out _));
+        Assert.DoesNotContain("hello", writeExecution.GetRawText(), StringComparison.Ordinal);
+
+        // run_id narrows to that run; a run that made no calls answers an empty list; limit keeps the latest.
+        var runTimeline = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?run_id={runId}");
+        Assert.Contains(runTimeline!, item => item.GetProperty("id").GetString() == executionId.ToString());
+        Assert.All(runTimeline!, item => Assert.Equal(runId.ToString(), item.GetProperty("run_id").GetString()));
+        var otherRun = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?run_id={Guid.NewGuid()}");
+        Assert.Empty(otherRun!);
+        var legacyName = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?runId={runId}");
+        Assert.Equal(runTimeline!.Length, legacyName!.Length);
+        var limited = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{sessionId}/tool-executions?limit=1");
+        Assert.Equal(timeline[^1].GetProperty("id").GetString(), Assert.Single(limited!).GetProperty("id").GetString());
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/v1/sessions/{sessionId}/tool-executions?run_id=nope")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync($"/api/v1/sessions/{sessionId}/tool-executions?limit=0")).StatusCode);
+
+        // The bounded result preview of the same finished call: evidence arguments, never the written bytes.
+        var previewResponse = await client.GetAsync($"/api/v1/tool-executions/{executionId}/preview");
+        Assert.Equal(HttpStatusCode.OK, previewResponse.StatusCode);
+        Assert.Equal("no-store", previewResponse.Headers.CacheControl?.ToString());
+        var preview = await previewResponse.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(executionId.ToString(), preview.GetProperty("execution_id").GetString());
+        Assert.Equal(runId.ToString(), preview.GetProperty("run_id").GetString());
+        Assert.Equal("write_file", preview.GetProperty("tool_id").GetString());
+        Assert.Equal("completed", preview.GetProperty("status").GetString());
+        Assert.Contains("filepath", preview.GetProperty("arguments").GetRawText(), StringComparison.Ordinal);
+        Assert.Equal("json", preview.GetProperty("preview").GetProperty("kind").GetString());
+        Assert.DoesNotContain("hello", await previewResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
 
         var orchestration = await client.GetFromJsonAsync<JsonElement>($"/api/v1/runs/{runId}/orchestration");
         Assert.Equal("completed", orchestration.GetProperty("run").GetProperty("status").GetString());
@@ -263,17 +360,15 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         var session = await (await client.PostAsJsonAsync("/api/v1/sessions", new { project_id = project.GetProperty("id").GetGuid(), title = "Ask session" })).Content.ReadFromJsonAsync<JsonElement>();
         var sessionId = session.GetProperty("id").GetGuid();
 
-        // Mode switching is the interactions endpoint's job: it validates the
-        // published mode_version_id and persists it onto the session. invoke-stream
-        // alone only labels the run; the frozen roster always comes from the
-        // session's persisted mode.
+        // Interactions select a published mode for this message. Later messages
+        // keep the session default unless they also select a mode explicitly.
         using var modeSwitch = await client.PostAsJsonAsync($"/api/v1/sessions/{sessionId}/interactions",
             new { content = "X是什么？", client_message_id = "ask-mode-1", mode_version_id = askModeVersion, dispatch_mode = "queued" });
         Assert.True(modeSwitch.IsSuccessStatusCode, $"ask mode switch failed: {modeSwitch.StatusCode}");
 
         // The mode-switch message already started a run; this one runs beside it (a queued one would
         // wait behind it and have no turn to stream yet).
-        var active = StartStreamingInvoke(client, sessionId, new { content = "X是什么？", client_message_id = "ask-e2e-1", dispatch_mode = "parallel" });
+        var active = StartStreamingInvoke(client, sessionId, new { content = "X是什么？", client_message_id = "ask-e2e-1", dispatch_mode = "parallel", mode_version_id = askModeVersion });
         var ack = await active.Acknowledgement.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
         var runId = ack.GetProperty("run_id").GetGuid();
 
@@ -300,7 +395,7 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
 
         var sessions = await client.GetFromJsonAsync<JsonElement[]>("/api/v1/sessions").ConfigureAwait(false);
         var sessionAfter = sessions!.Single(session => session.GetProperty("id").GetGuid() == sessionId);
-        Assert.Equal(askModeVersion, sessionAfter.GetProperty("mode_version_id").GetGuid());
+        Assert.Equal(session.GetProperty("mode_version_id").GetGuid(), sessionAfter.GetProperty("mode_version_id").GetGuid());
 
         var lineage = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/runs/{runId}/agent-lineage").ConfigureAwait(false);
         Assert.NotNull(lineage);
@@ -1646,6 +1741,8 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
             .ToList();
         var tierEvent = Assert.Single(runEvents, e => e.EventType == "orchestration.mode_tier_decided");
         Assert.Equal("free_form", ((JsonElement)tierEvent.Payload["payload"]!).GetProperty("tier").GetString());
+        var assignment = Assert.Single(runEvents, e => e.EventType == "worker.assigned");
+        Assert.Equal("写探针", ((JsonElement)assignment.Payload["payload"]!).GetProperty("title").GetString());
 
         var lineage = await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/runs/{runId}/agent-lineage").ConfigureAwait(false);
         var workers = lineage!.Where(instance => instance.GetProperty("layer").GetString() == "execution").ToArray();
@@ -2258,7 +2355,9 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         + "[spawn]\nmax_depth = 2\nmax_agents_per_run = 16\nmax_parallel_workers = 4\n\n"
         + "[scheduling]\nmax_active_runs_per_session = 2\nworker_retry_limit = 2\npreserve_partial_results = true\n\n"
         + "[supervision]\nrequired_before_final = true\nmax_revision_rounds = 2\n\n"
-        + $"[context]\ndefault_token_budget = {taskTokenBudget}\nrecent_message_limit = 24\noptimistic_revision = true\n\n"
+        + "[context]\ndefault_token_budget = 8192\n"
+        + $"task_token_budget = {taskTokenBudget}\nrun_token_budget = 0\n"
+        + "recent_message_limit = 24\noptimistic_revision = true\n\n"
         + "[memory]\ncandidate_only = true\nretrieval_limit = 8\n"
         + "allowed_scopes = [\"principal\", \"workspace\", \"project\", \"agent\"]\n"
         + "allowed_kinds = [\"fact\", \"preference\", \"decision\", \"success_pattern\", \"failure_pattern\", \"task_template\", \"supervision_rule\"]\n\n"
@@ -2820,6 +2919,41 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
 
     private sealed record ActiveInvoke(Task<JsonElement> Acknowledgement, Task<List<JsonElement>> Completion);
 
+    /// <summary>
+    /// Solo's master answers its task before the meeting writes the reply. Only its reasoning
+    /// used to reach the journal, so a provider that thinks silently left the turn blank until
+    /// the reply streamed. A task worker's words are journaled (with the task they belong to);
+    /// the conversation's own answer still streams on the run stream, not twice.
+    /// </summary>
+    [RequiresGraphSeedPackFact]
+    public async Task SoloMaster_JournalsTheWordsItWritesForItsTask()
+    {
+        var workspace = Path.Combine(_root, "solo-progress"); Directory.CreateDirectory(workspace);
+        var script = new ToolScriptedClient()
+            .WhenWorkerTurns([new TextContent("先读一下 README，再回答。")])
+            .WhenMeeting("你好，这是最终回答。");
+        _factory = new ToolChainFactory(_root, script, new FakeToolProvider());
+        var client = _factory.CreateClient();
+        await InstallGraphSeedPackAsync(client);
+        var project = await (await client.PostAsJsonAsync("/api/v1/projects", new { name = "solo", path = workspace })).Content.ReadFromJsonAsync<JsonElement>();
+        var solo = await LatestPublishedModeVersionIdAsync("solo");
+        var session = await (await client.PostAsJsonAsync("/api/v1/sessions", new { project_id = project.GetProperty("id").GetGuid(), title = "solo", mode_version_id = solo })).Content.ReadFromJsonAsync<JsonElement>();
+        var sessionId = session.GetProperty("id").GetGuid();
+        await StartStreamingInvoke(client, sessionId, new { content = "你好", client_message_id = "solo-1", mode_version_id = solo, dispatch_mode = "parallel" })
+            .Completion.WaitAsync(TimeSpan.FromSeconds(60));
+
+        var events = await _factory.Services.GetRequiredService<ILifecycleManager>().ReplayEventsAsync(sessionId, 0);
+        // The journal row wraps what the engine appended under "payload".
+        static JsonElement Inner(TinadecCore.Contracts.Events.EventEnvelope e) => JsonSerializer.SerializeToElement(e.Payload["payload"]);
+        static string? Field(JsonElement payload, string key) =>
+            payload.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null ? value.ToString() : null;
+        var text = events.Where(e => e.EventType == "model.output.delta").Select(Inner).Where(p => Field(p, "channel") == "text").ToArray();
+        Assert.NotEmpty(text);
+        Assert.All(text, p => Assert.False(string.IsNullOrEmpty(Field(p, "task_id"))));
+        Assert.Contains(text, p => Field(p, "delta")?.Contains("README", StringComparison.Ordinal) == true);
+        Assert.DoesNotContain(text, p => Field(p, "delta")?.Contains("这是最终回答", StringComparison.Ordinal) == true);
+    }
+
     private ActiveInvoke StartStreamingInvoke(HttpClient client, Guid sessionId, object body)
     {
         var acknowledgement = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2915,6 +3049,7 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         public int PlannerCalls;
         private readonly object _instructionsGate = new();
         private readonly List<string> _plannerInstructions = [];
+        public List<string> PlannerPrompts { get; } = [];
         /// <summary>Every planner turn's instructions, in order — the retry-hint
         /// contract (attempt 2 carries the first attempt's failure back to the
         /// model) is observable only here.</summary>
@@ -3057,7 +3192,11 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
                 || instructions?.Contains("规划层", StringComparison.Ordinal) == true
                 || prompt.Contains("规划", StringComparison.Ordinal) && !prompt.Contains("执行证据", StringComparison.Ordinal))
             {
-                lock (_instructionsGate) _plannerInstructions.Add(instructions ?? string.Empty);
+                lock (_instructionsGate)
+                {
+                    _plannerInstructions.Add(instructions ?? string.Empty);
+                    PlannerPrompts.Add(prompt);
+                }
                 Interlocked.Increment(ref PlannerCalls);
                 // Serve queued follow-ups only AFTER the first planner call (mirror
                 // ScriptedChatClient's PlannerCalls > 0 gate), so WhenPlanner is the
@@ -3241,7 +3380,7 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
         }
     }
 
-    private sealed class ToolChainFactory : WebApplicationFactory<Program>
+    private sealed class ToolChainFactory : IsolatedApiFactory
     {
         private readonly string _root;
         private readonly ToolScriptedClient _client;
@@ -3266,9 +3405,8 @@ public sealed partial class ToolChainEndpointTests : IAsyncLifetime
             _settings = settings;
         }
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting(WebHostDefaults.EnvironmentKey, "Testing");
             builder.ConfigureAppConfiguration((_, configuration) =>
             {
                 var settings = new Dictionary<string, string?>

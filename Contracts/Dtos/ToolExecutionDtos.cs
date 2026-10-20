@@ -21,6 +21,9 @@ public sealed class ToolWireRequestDto
     [JsonPropertyName("params")]
     public JsonElement? Params { get; init; }
 
+    [JsonPropertyName("execution_context")]
+    public ToolExecutionContextDto? ExecutionContext { get; init; }
+
 }
 
 /// <summary>Wire response a TinadecTools child process returns for one call.</summary>
@@ -37,6 +40,21 @@ public sealed class ToolWireResponseDto
 
     [JsonPropertyName("error")]
     public string? Error { get; init; }
+
+    /// <summary>
+    /// Tool handlers historically put a wire-level failure message in `result`
+    /// even though responses also expose `error`. Read both so the durable safe
+    /// message does not collapse to the generic "Tool call failed".
+    /// </summary>
+    [JsonIgnore]
+    public string? FailureMessage =>
+        IsSuccess
+            ? null
+            : !string.IsNullOrWhiteSpace(Error)
+                ? Error
+                : Result is { ValueKind: JsonValueKind.String } result
+                    ? result.GetString()
+                    : null;
 }
 
 /// <summary>

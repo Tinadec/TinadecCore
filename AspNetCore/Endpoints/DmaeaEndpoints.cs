@@ -21,6 +21,8 @@ namespace TinadecCore.AspNetCore.Endpoints;
 /// </summary>
 public static class DmaeaEndpoints
 {
+    private const int MaxToolExecutionLimit = 1000;
+
     public static IEndpointRouteBuilder MapDmaeaEndpoints(this IEndpointRouteBuilder app)
     {
         // POST /sessions/{sessionId}/invoke-stream was retired (plan §4.3 item 4):
@@ -91,28 +93,32 @@ public static class DmaeaEndpoints
             catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { }
         });
 
-        app.MapGet("/api/v1/sessions/{sessionId}/orchestration", async (string sessionId, StorageLifecycleService lifecycle, ProjectSessionStore sessions, IDbContextFactory<AgentConfigurationDbContext> cfgFactory, CancellationToken ct) =>
+        app.MapGet("/api/v1/sessions/{sessionId}/orchestration", async (string sessionId, StorageLifecycleService lifecycle, ILifecycleManager manager, ProjectSessionStore sessions, IDbContextFactory<AgentConfigurationDbContext> cfgFactory, CancellationToken ct) =>
         {
             if (!Guid.TryParse(sessionId, out var sessionGuid)) return Results.BadRequest(new { code = "INVALID_SESSION_ID" });
             var session = await sessions.FindAsync(sessionGuid, ct);
             if (session is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Session was not found." });
 
-            // Declared graph (additive-only): the published mode-version snapshot is
-            // the base layer, even before any run exists — what the UI draws is what
-            // the engine walks. Observed flows come from the durable task graph.
+            var runs = await lifecycle.ListRunsAsync(sessionGuid, ct);
+            var run = runs.FirstOrDefault();
+            FrozenRunConfigurationV1? frozenRun = null;
+            if (run is not null && await manager.GetFrozenRunConfigurationAsync(run.Id.ToString(), ct) is { } frozen)
+            {
+                try { frozenRun = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(frozen.Content, CheckpointJsonOptions); } catch (JsonException) { }
+            }
+            // A run is projected from its frozen graph; the current selection is
+            // only a preview before the session has any run.
             var declaredGraph = (object?)null;
-            if (session.ModeVersionId is { } modeVersionId)
+            if ((run is null ? session.ModeVersionId : frozenRun?.ModeVersionId) is { } modeVersionId)
             {
                 await using var cfg = await cfgFactory.CreateDbContextAsync(ct);
                 var snapshotJson = await cfg.ModeVersions.AsNoTracking()
                     .Where(x => x.Id == modeVersionId && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId)
                     .Select(x => x.SnapshotJson)
                     .FirstOrDefaultAsync(ct);
-                declaredGraph = OrchestrationGraphProjection.FromSnapshot(snapshotJson);
+                declaredGraph = run is null ? OrchestrationGraphProjection.FromSnapshot(snapshotJson)
+                    : ProjectFrozenGraph(frozenRun, snapshotJson);
             }
-
-            var runs = await lifecycle.ListRunsAsync(sessionGuid, ct);
-            var run = runs.FirstOrDefault();
             if (run is null) return Results.Json(new { run = (object?)null, graph = declaredGraph, nodes = Array.Empty<object>(), lanes = Array.Empty<object>(), flows = Array.Empty<object>(), assignments = Array.Empty<object>(), step_results = Array.Empty<object>(), context_packs = Array.Empty<object>(), supervision_findings = Array.Empty<object>() }, options: new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower });
             var events = await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
             var checkpointRow = await lifecycle.GetCurrentRunCheckpointAsync(run.Id, ct);
@@ -162,7 +168,7 @@ public static class DmaeaEndpoints
                             waits = Array.Empty<object>()
                         }
                     });
-            var nodes = events.Where(e => e.EventType is "task.assigned" or "step.result.created" or "worker.completed" or "worker.blocked" or "worker.failed")
+            var nodes = CheckpointTaskNodes(checkpoint, run.Id.ToString(), sessionId, LaneOfTaskSession, null, run.CreatedAt) ?? events.Where(e => e.EventType is "task.assigned" or "step.result.created" or "worker.completed" or "worker.blocked" or "worker.failed")
                 .Select(e =>
                 {
                     var nodeId = PayloadString(e.Payload, "task_id") ?? PayloadString(e.Payload, "task_node_id") ?? "";
@@ -191,7 +197,7 @@ public static class DmaeaEndpoints
                         updated_at = e.Timestamp
                     };
                 })
-                .ToList();
+                .Cast<object>().ToList();
             var stepResults = events.Where(e => e.EventType == "step.result.created")
                 .Select(e => new
                 {
@@ -220,7 +226,7 @@ public static class DmaeaEndpoints
                 graph = declaredGraph,
                 nodes,
                 lanes,
-                flows = OrchestrationGraphProjection.FlowsFromCheckpoint(checkpoint, session.ConversationTemplateSlug),
+                flows = OrchestrationGraphProjection.FlowsFromCheckpoint(checkpoint, frozenRun?.Graph?.ConversationTemplateSlug),
                 assignments = Array.Empty<object>(),
                 step_results = stepResults,
                 context_packs = Array.Empty<object>(),
@@ -231,13 +237,32 @@ public static class DmaeaEndpoints
             });
         });
 
-        app.MapGet("/api/v1/sessions/{sessionId}/tool-executions", async (string sessionId, StorageLifecycleService lifecycle, ProjectSessionStore sessions, CancellationToken ct) =>
+        // run_id narrows the replay to one run in the index query; limit keeps the most recent
+        // rows (still in sequence order). runId is accepted for clients written before snake_case.
+        app.MapGet("/api/v1/sessions/{sessionId}/tool-executions", async (string sessionId, HttpRequest request, StorageLifecycleService lifecycle, ProjectSessionStore sessions, CancellationToken ct) =>
         {
             if (!Guid.TryParse(sessionId, out var sessionGuid)) return Results.BadRequest(new { code = "INVALID_SESSION_ID" });
+            var runText = request.Query["run_id"].FirstOrDefault() ?? request.Query["runId"].FirstOrDefault();
+            Guid? runGuid = null;
+            if (!string.IsNullOrWhiteSpace(runText))
+            {
+                if (!Guid.TryParse(runText, out var parsedRun)) return Results.BadRequest(new { code = "INVALID_RUN_ID" });
+                runGuid = parsedRun;
+            }
+            int? limit = null;
+            var limitText = request.Query["limit"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(limitText))
+            {
+                if (!int.TryParse(limitText, out var parsedLimit) || parsedLimit < 1) return Results.BadRequest(new { code = "INVALID_LIMIT" });
+                limit = Math.Min(parsedLimit, MaxToolExecutionLimit);
+            }
             if (await sessions.FindAsync(sessionGuid, ct) is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Session was not found." });
-            var events = await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
+            var events = runGuid is { } run
+                ? await lifecycle.ReplayRunEventsAsync(sessionGuid, run, ct)
+                : await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
             var items = BuildToolExecutionTimeline(events, sessionId);
-            return Results.Ok(items);
+            IReadOnlyList<object> page = limit is { } take && items.Count > take ? items.Skip(items.Count - take).ToList() : items;
+            return Results.Ok(page);
         });
 
         app.MapGet("/api/v1/sessions/{sessionId}/task-nodes", async (string sessionId, StorageLifecycleService lifecycle, ProjectSessionStore sessions, CancellationToken ct) =>
@@ -300,17 +325,14 @@ public static class DmaeaEndpoints
             }
         });
 
-        app.MapGet("/api/v1/runs/{runId}/orchestration", async (string runId, StorageLifecycleService lifecycle, IAgentInstanceService instances, ILifecycleManager manager, IDbContextFactory<AgentConfigurationDbContext> agentConfigFactory, ProjectSessionStore sessionStore, CancellationToken ct) =>
+        app.MapGet("/api/v1/runs/{runId}/orchestration", async (string runId, StorageLifecycleService lifecycle, IAgentInstanceService instances, ILifecycleManager manager, IDbContextFactory<AgentConfigurationDbContext> agentConfigFactory, CancellationToken ct) =>
         {
             if (!Guid.TryParse(runId, out var runGuid)) return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
             var run = await lifecycle.FindRunAsync(runGuid, ct);
             if (run is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Run was not found." });
 
-            // Declared graph + observed flows (additive-only): the session's
-            // published mode-version snapshot is the base layer; flows come from
-            // the durable task graph, the same source /replay rebuilds from. The
-            // tier comes from the run's frozen graph section (schema v2 freezes
-            // one for every mode).
+            // Current session preferences must never rewrite an admitted run's
+            // declared graph or its conversation identity.
             var frozen = await manager.GetFrozenRunConfigurationAsync(runGuid.ToString(), ct);
             FrozenRunConfigurationV1? parsedFrozen = null;
             if (frozen is not null)
@@ -319,19 +341,15 @@ public static class DmaeaEndpoints
             }
 
             var declaredGraph = (object?)null;
-            string? conversationTemplateSlug = null;
-            if (await sessionStore.FindAsync(run.SessionId, ct) is { } orchestrationSession)
+            var conversationTemplateSlug = parsedFrozen?.Graph?.ConversationTemplateSlug;
+            if (parsedFrozen?.ModeVersionId is { } modeVersionId)
             {
-                conversationTemplateSlug = orchestrationSession.ConversationTemplateSlug;
-                if (orchestrationSession.ModeVersionId is { } modeVersionId)
-                {
-                    await using var graphCfg = await agentConfigFactory.CreateDbContextAsync(ct);
-                    var snapshotJson = await graphCfg.ModeVersions.AsNoTracking()
-                        .Where(x => x.Id == modeVersionId && x.TenantId == orchestrationSession.TenantId && x.WorkspaceId == orchestrationSession.WorkspaceId)
-                        .Select(x => x.SnapshotJson)
-                        .FirstOrDefaultAsync(ct);
-                    declaredGraph = OrchestrationGraphProjection.FromSnapshot(snapshotJson, parsedFrozen?.Graph?.Tier);
-                }
+                await using var graphCfg = await agentConfigFactory.CreateDbContextAsync(ct);
+                var snapshotJson = await graphCfg.ModeVersions.AsNoTracking()
+                    .Where(x => x.Id == modeVersionId && x.TenantId == run.TenantId && x.WorkspaceId == run.WorkspaceId)
+                    .Select(x => x.SnapshotJson)
+                    .FirstOrDefaultAsync(ct);
+                declaredGraph = ProjectFrozenGraph(parsedFrozen, snapshotJson);
             }
             var checkpointRow = await lifecycle.GetCurrentRunCheckpointAsync(runGuid, ct);
             FullDuplexCheckpointV1? checkpoint = null;
@@ -374,7 +392,7 @@ public static class DmaeaEndpoints
             var nodeAgentNames = agentInstanceRows.Where(a => a.TaskId is not null)
                 .GroupBy(a => a.TaskId!.Value)
                 .ToDictionary(g => g.Key, g => DisplayNameFor(g.First()));
-            var nodes = events.Where(e => e.EventType is "task.dispatched" or "task.assigned" or "worker.completed" or "worker.blocked" or "worker.failed" or "step.result.created").Select(e =>
+            var nodes = CheckpointTaskNodes(checkpoint, runGuid.ToString(), run.SessionId.ToString(), LaneOfTask, nodeAgentNames, run.CreatedAt) ?? events.Where(e => e.EventType is "task.dispatched" or "task.assigned" or "worker.completed" or "worker.blocked" or "worker.failed" or "step.result.created").Select(e =>
             {
                 var nodeId = PayloadString(e.Payload, "task_id") ?? PayloadString(e.Payload, "task_node_id") ?? "";
                 var nodeAgentName = Guid.TryParse(nodeId, out var nodeGuid) && nodeAgentNames.TryGetValue(nodeGuid, out var dn) ? dn : null;
@@ -403,7 +421,7 @@ public static class DmaeaEndpoints
                     created_at = e.Timestamp,
                     updated_at = e.Timestamp
                 };
-            }).ToList();
+            }).Cast<object>().ToList();
             var lanes = checkpoint is null
                 ? new List<object>()
                 : (checkpoint.Lanes.Count > 0
@@ -620,7 +638,98 @@ public static class DmaeaEndpoints
             catch (ArgumentException ex) { return Results.BadRequest(new { code = "INVALID_SPAWN", message = ex.Message }); }
         });
 
+        // The policy ceilings are editable only inside runtime.toml, which means the number that
+        // stopped a legitimate run (two active runs, a nested spawn, a revision budget) was
+        // invisible in the product. This read-only surface reports the effective values, the
+        // installed baseline and which keys an operator changed, so "it is the default" and
+        // "somebody lowered it" are distinguishable without opening a TOML file.
+        app.MapGet("/api/v1/agent-runtime-policy", (IAgentRuntimeConfiguration configuration) =>
+        {
+            var current = configuration.Current;
+            var diagnostic = configuration.Diagnostic;
+            var comparison = AgentRuntimePolicyReport.Compare(current, AgentRuntimePolicyReport.BundledPath);
+            return Results.Ok(new
+            {
+                revision = current.Version,
+                content_hash = current.ContentHash,
+                loaded_at = current.LoadedAt,
+                source_path = diagnostic.SourcePath,
+                document_id = "runtime",
+                diagnostic = new { state = diagnostic.State, detail = diagnostic.Detail, checked_at = diagnostic.CheckedAt },
+                defaults_available = comparison.DefaultsAvailable,
+                // Dotted keys (`scheduling.max_active_runs_per_session`) whose effective value
+                // differs from the baseline this build ships.
+                deviations = comparison.Deviations,
+                spawn = new
+                {
+                    max_depth = current.Spawn.MaxDepth,
+                    max_agents_per_run = current.Spawn.MaxAgentsPerRun,
+                    max_parallel_workers = current.Spawn.MaxParallelWorkers
+                },
+                scheduling = new
+                {
+                    max_active_runs_per_session = current.Scheduling.MaxActiveRunsPerSession,
+                    worker_retry_limit = current.Scheduling.WorkerRetryLimit,
+                    preserve_partial_results = current.Scheduling.PreservePartialResults
+                },
+                supervision = new
+                {
+                    required_before_final = current.Supervision.RequiredBeforeFinal,
+                    max_revision_rounds = current.Supervision.MaxRevisionRounds
+                },
+                context = new
+                {
+                    default_token_budget = current.Context.DefaultTokenBudget,
+                    // 0 disables the cumulative fuse; the effective value says what a legacy
+                    // document (no task_token_budget key) actually runs with.
+                    task_token_budget = current.Context.TaskTokenBudget,
+                    effective_task_token_budget = current.Context.EffectiveTaskTokenBudget,
+                    run_token_budget = current.Context.RunTokenBudget,
+                    recent_message_limit = current.Context.RecentMessageLimit
+                },
+                tools = new
+                {
+                    max_tool_calls = current.Tools.MaxToolCalls,
+                    max_tool_rounds = current.Tools.MaxToolRounds,
+                    default_timeout_seconds = current.Tools.DefaultTimeoutSeconds
+                }
+            });
+        });
+
         return app;
+    }
+
+    private static object? ProjectFrozenGraph(FrozenRunConfigurationV1? frozen, string? snapshotJson)
+    {
+        if (frozen?.Graph is not { } graph) return null;
+        var published = JsonSerializer.SerializeToElement(OrchestrationGraphProjection.FromSnapshot(snapshotJson), CheckpointJsonOptions);
+        var labels = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (published.ValueKind == JsonValueKind.Object && published.TryGetProperty("nodes", out var sourceNodes))
+            foreach (var node in sourceNodes.EnumerateArray())
+                if (node.TryGetProperty("node_key", out var key) && key.GetString() is { } name) labels.TryAdd(name, node);
+        var definitions = frozen.OperationAgents.Concat(frozen.ExecutionAgents).ToArray();
+        return new
+        {
+            tier = graph.Tier,
+            nodes = graph.Nodes.Select(node =>
+            {
+                labels.TryGetValue(node.NodeKey, out var authored);
+                return new
+                {
+                    node_key = node.NodeKey,
+                    label = authored.ValueKind == JsonValueKind.Object && authored.TryGetProperty("label", out var label) ? label.GetString() : node.AgentSlug,
+                    layer = node.Layer,
+                    agent_definition_id = definitions.FirstOrDefault(agent => agent.Id == node.AgentSlug)?.AgentDefinitionId,
+                    is_conversation = node.IsConversation,
+                    relationship = authored.ValueKind == JsonValueKind.Object && authored.TryGetProperty("relationship", out var relationship) ? relationship : (JsonElement?)null
+                };
+            }).ToArray(),
+            edges = graph.Edges.Select(edge => new
+            {
+                edge_key = edge.EdgeKey, source_node_key = edge.SourceNodeKey,
+                target_node_key = edge.TargetNodeKey, data_contract = edge.DataContract
+            }).ToArray()
+        };
     }
 
     private static async Task WriteChunkAsync(HttpContext context, long sequence, string kind, DateTimeOffset occurredAt, object chunk, CancellationToken ct)
@@ -646,6 +755,39 @@ public static class DmaeaEndpoints
     {
         if (payload.TryGetValue("payload", out var inner) && inner is JsonElement { ValueKind: JsonValueKind.Object } obj) return obj;
         return default;
+    }
+
+    /// <summary>
+    /// The run's task plan as its checkpoint records it: one node per task with its title,
+    /// description, status and priority. The event projection this replaces read a "title" from
+    /// task.assigned (no longer emitted) and worker/step events (which never carry one), so the
+    /// plan showed numbered blank rows, every priority 1, and a task once per event about it.
+    /// Null without a checkpoint or tasks; callers then fall back to the event projection.
+    /// </summary>
+    private static List<object>? CheckpointTaskNodes(FullDuplexCheckpointV1? checkpoint, string runId, string sessionId,
+        Func<DurableTaskNode, string> laneOf, IReadOnlyDictionary<Guid, string>? agentNames, DateTimeOffset createdAt)
+    {
+        if (checkpoint is null || checkpoint.Tasks.Count == 0) return null;
+        return checkpoint.Tasks.Select((task, index) => (object)new
+        {
+            id = task.TaskId.ToString(),
+            graph_id = "",
+            run_id = runId,
+            session_id = sessionId,
+            title = string.IsNullOrWhiteSpace(task.Title) ? task.TaskKey : task.Title,
+            description = task.Description ?? "",
+            status = task.Status,
+            lane_key = laneOf(task),
+            agent_display_name = agentNames is not null && agentNames.TryGetValue(task.TaskId, out var name) ? name : null,
+            // Plan order when the planner gave no priority, so rows keep the order they were planned in.
+            priority = task.Priority > 0 ? task.Priority : index + 1,
+            risk = task.Risk,
+            success_criteria = task.SuccessCriteria,
+            dependencies = task.Dependencies,
+            required_capabilities = task.RequiredCapabilities,
+            created_at = createdAt,
+            updated_at = createdAt
+        }).ToList();
     }
 
     private static string? PayloadString(IReadOnlyDictionary<string, object?> payload, string key)
@@ -772,6 +914,20 @@ public static class DmaeaEndpoints
 
             var summary = EventSummary(e.Payload);
             if (!string.IsNullOrWhiteSpace(summary)) row.Summary = summary;
+            row.TaskId = PayloadString(e.Payload, "task_id") ?? row.TaskId;
+            row.AgentInstanceId = PayloadString(e.Payload, "agent_instance_id") ?? row.AgentInstanceId;
+            if (e.EventType == "tool.execution.requested")
+            {
+                // Sentence data for the conversation feed: the approval evidence projection,
+                // stamped onto the request event, never the raw parameters.
+                row.ArgumentsSummary = PayloadString(e.Payload, "arguments_summary") ?? row.ArgumentsSummary;
+                row.ResourcePath = PayloadString(e.Payload, "resource_path") ?? row.ResourcePath;
+                row.Command = PayloadString(e.Payload, "command") ?? row.Command;
+                row.Cwd = PayloadString(e.Payload, "cwd") ?? row.Cwd;
+                row.Query = PayloadString(e.Payload, "query") ?? row.Query;
+            }
+            if (e.EventType is "tool.execution.failed" or "tool.execution.outcome_unknown")
+                row.ErrorCategory = PayloadString(e.Payload, "error_category") ?? PayloadString(e.Payload, "category") ?? row.ErrorCategory;
             var toolSuccess = PayloadBool(e.Payload, "tool_success");
             if (toolSuccess is not null) row.ToolSuccess = toolSuccess;
 
@@ -855,7 +1011,15 @@ public static class DmaeaEndpoints
                 updated_seq = row.UpdatedSeq,
                 event_types = row.EventTypes.ToArray(),
                 checkpoint_summary = string.Empty,
-                tool_success = row.ToolSuccess
+                tool_success = row.ToolSuccess,
+                task_id = row.TaskId,
+                agent_instance_id = row.AgentInstanceId,
+                error_category = row.ErrorCategory,
+                arguments_summary = row.ArgumentsSummary,
+                resource_path = row.ResourcePath,
+                command = row.Command,
+                cwd = row.Cwd,
+                query = row.Query
             }));
         }
 
@@ -894,6 +1058,14 @@ public static class DmaeaEndpoints
         public string? ApprovalId { get; set; }
         public string Summary { get; set; } = string.Empty;
         public bool? ToolSuccess { get; set; }
+        public string? TaskId { get; set; }
+        public string? AgentInstanceId { get; set; }
+        public string? ErrorCategory { get; set; }
+        public string? ArgumentsSummary { get; set; }
+        public string? ResourcePath { get; set; }
+        public string? Command { get; set; }
+        public string? Cwd { get; set; }
+        public string? Query { get; set; }
         public DateTimeOffset RequestedAt { get; set; }
         public DateTimeOffset UpdatedAt { get; set; }
         public long RequestedSeq { get; set; }

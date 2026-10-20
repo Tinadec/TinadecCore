@@ -70,6 +70,16 @@ public sealed class ApprovalEvidenceProjectorTests
         Assert.NotEqual(first.Arguments, other.Arguments);
     }
 
+    [Fact]
+    public void BinaryWritePayloadIsFingerprintedInsteadOfExposedInApprovalLists()
+    {
+        var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("private-package-content"));
+        var evidence = ApprovalEvidenceProjector.Project("write_file", $$"""{"filepath":"asset.bin","content_base64":"{{encoded}}"}""");
+        Assert.Equal("asset.bin", evidence.ResourcePath);
+        Assert.DoesNotContain(encoded, evidence.Arguments);
+        Assert.Contains("sha256 ", evidence.Arguments);
+    }
+
     [Theory]
     [InlineData("api_key")]
     [InlineData("token")]
@@ -155,5 +165,20 @@ public sealed class ApprovalEvidenceProjectorTests
 
         Assert.Equal("sandbox_reset", evidence.Summary);
         Assert.Equal("{}", evidence.Arguments);
+    }
+
+    [Fact]
+    public void QueryOf_ReadsTheSearchTermFromTheRedactedProjection()
+    {
+        var search = ApprovalEvidenceProjector.Project("file_search", """{"pattern":"useResults","path":"src"}""");
+        var long_ = ApprovalEvidenceProjector.Project("mcp_search", "{\"query\":\"" + new string('q', 600) + "\"}");
+        var none = ApprovalEvidenceProjector.Project("read_file", """{"filepath":"a.ts"}""");
+        var unparsed = ApprovalEvidenceProjector.Project("file_search", "not json");
+
+        Assert.Equal("useResults", ApprovalEvidenceProjector.QueryOf(search));
+        Assert.Equal("src", search.ResourcePath);
+        Assert.EndsWith("…[truncated]", ApprovalEvidenceProjector.QueryOf(long_), StringComparison.Ordinal);
+        Assert.Null(ApprovalEvidenceProjector.QueryOf(none));
+        Assert.Null(ApprovalEvidenceProjector.QueryOf(unparsed));
     }
 }

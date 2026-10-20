@@ -12,9 +12,12 @@ public static class TinadecCoreEndpointRouteBuilderExtensions
     public static IEndpointRouteBuilder MapTinadecCore(this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapCoreDiagnosticsEndpoints();
+        if (endpoints.ServiceProvider.GetService<TinadecCore.Runtime.IStorageScopeRegistry>() is not null)
+            endpoints.MapStorageScopeEndpoints();
         endpoints.MapStorageEndpoints();
         endpoints.MapAttachmentEndpoints();
         endpoints.MapDmaeaEndpoints();
+        endpoints.MapCorrectionEndpoints();
         endpoints.MapAgentConfigurationEndpoints();
         endpoints.MapModelAgentControlEndpoints();
         endpoints.MapAgentPackEndpoints();
@@ -28,7 +31,10 @@ public static class TinadecCoreEndpointRouteBuilderExtensions
         endpoints.MapUserToolActionEndpoints();
         endpoints.MapDirectToolEndpoints();
         endpoints.MapTerminalEndpoints();
+        endpoints.MapToolExecutionPreviewEndpoints();
         endpoints.MapMcpEndpoints();
+        endpoints.MapToolSettingsEndpoints();
+        endpoints.MapToolSkillEndpoints();
         endpoints.MapMarketEndpoints();
         endpoints.MapTinaChatEndpoints();
         endpoints.MapOrganizationEndpoints();

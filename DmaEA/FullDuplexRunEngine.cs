@@ -162,6 +162,15 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
     // owner is unwinding. Keep that wake-up durable until the owner has left the
     // running set; otherwise the queue item is consumed and silently discarded.
     private readonly ConcurrentDictionary<Guid, byte> _wakeAfterRun = new();
+    // The user-visible answer of a run being produced. A run's answer is generated in one tick
+    // (the meeting/interaction call streams into it) and published in a later one (finalization),
+    // so the draft outlives a single method. Keyed by run id because runs advance in parallel,
+    // and dropped at the terminal boundary so a long-lived host does not retain answers.
+    private readonly ConcurrentDictionary<Guid, AnswerDraft> _answerDrafts = new();
+    // Live frames of runs a client is following, so the read side does not poll storage.
+    // Optional: an engine built without one (a test fixture) simply publishes nothing and
+    // followers replay the durable stream, which is always correct.
+    private readonly RunStreamProjection? _projection;
     private readonly string _ownerId = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
 
     public FullDuplexRunEngine(
@@ -191,6 +200,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         _directiveValidator = directiveValidator ?? services.GetService(typeof(IOrchestrationDirectiveValidator)) as IOrchestrationDirectiveValidator;
         _longTermMemory = services.GetService(typeof(ILongTermMemoryService)) as ILongTermMemoryService;
         _resourceLeases = services.GetService(typeof(IResourceLeaseService)) as IResourceLeaseService;
+        _projection = services.GetService(typeof(RunStreamProjection)) as RunStreamProjection;
         _logger = logger;
     }
 
@@ -327,6 +337,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         {
             await _instances.ReleaseRunInstancesAsync(runId, cancellationToken).ConfigureAwait(false);
             await ReleaseRunLeasesAsync(runId, cancellationToken).ConfigureAwait(false);
+            if (_services.GetService<IToolExecutionContextLifecycle>() is { } contexts) await contexts.ReleaseAsync(runId.ToString(), cancellationToken).ConfigureAwait(false);
             await SetRunMembersOfflineAsync(runId, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -509,6 +520,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             }
             var checkpoint = await LoadOrCreateCheckpointAsync(runId, run, sessionId, turnId, trigger, stoppingToken).ConfigureAwait(false);
             if (checkpoint is null) return;
+            if (CorrectionRuntimePolicy.IsStructuredInvestigation(configuration.RuntimePolicy))
+                checkpoint = await EnsureCorrectionAsync(run, configuration, checkpoint, stoppingToken).ConfigureAwait(false);
             if (chatInput is not null && checkpoint.UserGoal != chatInput.Content)
             {
                 await FailRunAsync(runId, checkpoint, "tina_chat_input_locked", "The checkpoint goal no longer matches the accepted intent.", stoppingToken).ConfigureAwait(false);
@@ -601,7 +614,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 && run.Status is not RunStatus.AwaitingUser and not RunStatus.Executing)
             {
                 if (checkpoint.SupervisionDecision == "escalate" && !checkpoint.AwaitingApprovalExpiryReview)
-                    await PublishSupervisionReviewAsync(run, checkpoint, stoppingToken).ConfigureAwait(false);
+                    await PublishSupervisionReviewAsync(run, configuration, checkpoint, stoppingToken).ConfigureAwait(false);
                 await TrySetRunStatusAsync(run.RunId, "awaiting_user", "Supervision requires user review.", stoppingToken).ConfigureAwait(false);
                 return;
             }
@@ -679,6 +692,46 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                         checkpoint = await RespondToInteractionAsync(run, configuration, checkpoint, stoppingToken).ConfigureAwait(false);
                         break;
                     case "awaiting_user":
+                        if (CorrectionRuntimePolicy.IsStructuredInvestigation(configuration.RuntimePolicy)
+                            && checkpoint.Correction is not null)
+                        {
+                            var unanswered = checkpoint.Correction.OpenQuestions.Any(question => question.Blocking && question.AnsweredAt is null);
+                            if (!unanswered)
+                            {
+                                var completionUnresolved = CorrectionTracePolicy.EvaluateCompletion(
+                                    checkpoint.Correction,
+                                    configuration.RuntimePolicy!,
+                                    checkpoint.UserGoal,
+                                    checkpoint.Correction.Completion.ModifiedArtifacts.Count > 0);
+                                if (completionUnresolved is null)
+                                {
+                                    checkpoint.Correction.Status = "ready";
+                                    checkpoint.Correction.Phase = "CONVERGE";
+                                    checkpoint.Correction.Revision++;
+                                    checkpoint.Correction.UpdatedAt = DateTimeOffset.UtcNow;
+                                    checkpoint.Phase = "finalizing";
+                                    checkpoint = await SaveCheckpointAsync(
+                                        checkpoint,
+                                        checkpoint.CheckpointRevision,
+                                        "correction-finalizing",
+                                        stoppingToken).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    checkpoint.Correction.Status = "investigating";
+                                    checkpoint.Correction.Revision++;
+                                    checkpoint.Correction.UpdatedAt = DateTimeOffset.UtcNow;
+                                    checkpoint.Phase = "executing";
+                                    checkpoint = await SaveCheckpointAsync(
+                                        checkpoint,
+                                        checkpoint.CheckpointRevision,
+                                        "correction-resumed",
+                                        stoppingToken).ConfigureAwait(false);
+                                }
+                                await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, stoppingToken).ConfigureAwait(false);
+                            }
+                            break;
+                        }
                         // A resumed escalation is an explicit user choice to
                         // continue with the recorded incomplete outcome. Corrections
                         // are applied above as context patches and move the checkpoint
@@ -1176,6 +1229,42 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         return await SaveCheckpointAsync(initial, run.CheckpointRevision, "admitted", cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task<FullDuplexCheckpointV1> EnsureCorrectionAsync(
+        RunState run,
+        FrozenRunConfigurationV1 configuration,
+        FullDuplexCheckpointV1 checkpoint,
+        CancellationToken cancellationToken)
+    {
+        if (checkpoint.Correction is not null) return checkpoint;
+
+        CorrectionTraceState trace;
+        if (string.Equals(run.RunKind, "correction_reopen", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParse(run.ParentRunId, out var parentRunId))
+        {
+            var parentCheckpoint = await _lifecycle.GetCurrentRunCheckpointAsync(parentRunId.ToString(), cancellationToken).ConfigureAwait(false);
+            if (parentCheckpoint is null)
+                throw new InvalidDataException("The correction episode has no parent checkpoint.");
+            var parent = JsonSerializer.Deserialize<FullDuplexCheckpointV1>(parentCheckpoint.Content, JsonOptions)
+                ?? throw new InvalidDataException("The correction episode parent checkpoint is empty.");
+            trace = parent.Correction is null
+                ? CorrectionTracePolicy.Create(run, checkpoint.UserGoal, parentRunId)
+                : CorrectionTracePolicy.Clone(parent.Correction, run);
+            trace.ParentRunId = parentRunId;
+        }
+        else
+        {
+            trace = CorrectionTracePolicy.Create(run, checkpoint.UserGoal);
+        }
+
+        checkpoint.Correction = trace;
+        checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "correction-started", cancellationToken).ConfigureAwait(false);
+        await AppendEventAsync(Guid.Parse(run.RunId), "correction.trace.updated",
+            "Correction trace initialized.",
+            new { run_id = run.RunId, episode_id = trace.EpisodeId, revision = trace.Revision, trace = trace.ToDto() },
+            cancellationToken, idempotencyKey: $"correction-started:{run.RunId}").ConfigureAwait(false);
+        return checkpoint;
+    }
+
     private async Task<FullDuplexCheckpointV1> PlanAsync(
         RunState run,
         FrozenRunConfigurationV1 configuration,
@@ -1217,10 +1306,14 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         // that it executes, which is what lets it reuse the checkpointed tool-turn loop
         // (approval parking, failure feedback, loop guard, tool timeline) instead of
         // needing a second, ungoverned execution path.
-        if (string.Equals(graph.Tier, FrozenGraphTiers.SoloDispatch, StringComparison.Ordinal)
+        var prepareSpace = configuration.SpaceOptions is { } spaceOptions
+            && (spaceOptions.SpecEnabled || spaceOptions.Worktree) && !checkpoint.SpacePreparationComplete;
+        if ((string.Equals(graph.Tier, FrozenGraphTiers.SoloDispatch, StringComparison.Ordinal) || prepareSpace)
             && checkpoint.PlanRevision == 0)
         {
-            checkpoint.Tasks = BuildSoloMasterTask(configuration, checkpoint);
+            checkpoint.Tasks = BuildSoloMasterTask(configuration, checkpoint,
+                isWorkflowPreparation: prepareSpace && configuration.SpaceOptions?.WorkflowModeVersionId is not null);
+            checkpoint.Tasks[0].IsSpacePreparation = prepareSpace;
             SyncLanes(checkpoint);
             checkpoint.PlanRevision++;
             checkpoint.Phase = "executing";
@@ -1255,8 +1348,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 }, cancellationToken, soloTask.TaskId).ConfigureAwait(false);
             return checkpoint;
         }
-        var context = await BuildContextAsync(run, configuration, plannerDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var assembly = await AssemblePromptAsync(configuration, plannerDefinition, context, cancellationToken).ConfigureAwait(false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), plannerDefinition, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), plannerDefinition, context, cancellationToken).ConfigureAwait(false);
         await AppendEventAsync(Guid.Parse(run.RunId), "context.packed", "Planner context assembled.", new
         {
             evidence_count = context.Evidence.Count,
@@ -1285,7 +1378,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             {
                 var contextForPlanner = CreateRunContext(run, checkpoint);
                 var planner = new PlanningAgent(CreateModelFactory(configuration, checkpoint, plannerDefinition,
-                    checkpoint.PlannerAgentId, null), _logger);
+                    checkpoint.PlannerAgentId, null, AnswerStreaming.None), _logger);
                 // Attempt 2 carries the first attempt's failure back to the model: a
                 // byte-identical blind resend re-commits the same mistake (the 2026-09-17
                 // plan_parse_failed cluster failed both attempts with the same scalar
@@ -1419,6 +1512,14 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 throw new RunAwaitingExternalDecisionException();
             if (checkpoint.Tasks.All(item => item.Status is "completed" or "failed" or "blocked"))
             {
+                if (configuration.SpaceOptions?.WorkflowModeVersionId is not null
+                    && checkpoint.SpacePreparationComplete && checkpoint.Tasks.Any(item => item.IsSpacePreparation))
+                {
+                    checkpoint.Tasks.Clear();
+                    checkpoint.PlanRevision = 0;
+                    checkpoint.Phase = "planning";
+                    return await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "space-prepared", cancellationToken).ConfigureAwait(false);
+                }
                 checkpoint.Phase = "reviewing";
                 return await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "execution-complete", cancellationToken).ConfigureAwait(false);
             }
@@ -1476,8 +1577,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
 
         // Tool-capable workers are advanced by the single run owner below. Plain
         // model-only workers can still make their first model turn in parallel.
-        var textOnly = ready.Where(task => surfaces.TryGetValue(task.TaskId, out var tools) && tools.Count == 0).ToList();
-        var toolCapable = ready.Where(task => surfaces.TryGetValue(task.TaskId, out var tools) && tools.Count != 0).ToList();
+        var textOnly = ready.Where(task => !task.IsSpacePreparation && surfaces.TryGetValue(task.TaskId, out var tools) && tools.Count == 0).ToList();
+        var toolCapable = ready.Where(task => surfaces.TryGetValue(task.TaskId, out var tools) && (tools.Count != 0 || task.IsSpacePreparation)).ToList();
         var results = await Task.WhenAll(textOnly.Select(task => ExecuteTextTaskAsync(run, configuration, checkpoint, plannerId, task, cancellationToken))).ConfigureAwait(false);
         var contextChanged = await ApplyPendingContextPatchesAsync(run, checkpoint, cancellationToken).ConfigureAwait(false);
         foreach (var result in results)
@@ -1528,6 +1629,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             // shared graph belongs to the run owner, not to a disposable worker snapshot.
             .Where(task => !surfaces[task.TaskId].Any(tool =>
                 CoreVirtualToolPolicy.IsTaskDispatch(tool.ToolId) || CoreVirtualToolPolicy.IsTaskWait(tool.ToolId)))
+            .Where(task => !task.IsSpacePreparation)
             .ToList();
         var serialToolTasks = toolCapable.Except(parallelToolTasks).ToList();
         var usageBeforeParallel = checkpoint.ModelUsage;
@@ -1536,9 +1638,15 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             : await Task.WhenAll(parallelToolTasks.Select(task => ExecuteParallelToolTaskAsync(
                 run, configuration, checkpoint, plannerId, task, cancellationToken, surfaces[task.TaskId]))).ConfigureAwait(false);
         var parallelWaiting = false;
+        var correctionMerged = false;
         foreach (var result in parallelResults)
         {
-            MergeParallelTaskCheckpoint(checkpoint, result.Checkpoint, result.TaskId);
+            correctionMerged |= MergeParallelTaskCheckpoint(
+                checkpoint,
+                result.Checkpoint,
+                result.TaskId,
+                configuration.RuntimePolicy,
+                checkpoint.UserGoal);
             checkpoint.ModelUsage = Maf18RuntimeAdapter.AddUsage(checkpoint.ModelUsage,
                 Maf18RuntimeAdapter.UsageSince(result.Checkpoint.ModelUsage, usageBeforeParallel));
             if (result.Waiting)
@@ -1550,6 +1658,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             if (result.Result is not null)
                 await ApplyTaskResultAsync(run, configuration, runId, checkpoint, result.Result, cancellationToken).ConfigureAwait(false);
         }
+        if (correctionMerged && checkpoint.Correction is not null)
+            await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
         if (parallelWaiting)
         {
             checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "tool-awaiting-decision", cancellationToken).ConfigureAwait(false);
@@ -1607,16 +1717,29 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         return clone;
     }
 
-    private static void MergeParallelTaskCheckpoint(
+    private static bool MergeParallelTaskCheckpoint(
         FullDuplexCheckpointV1 target,
         FullDuplexCheckpointV1 source,
-        Guid taskId)
+        Guid taskId,
+        CorrectionRuntimePolicyDto? runtimePolicy,
+        string goal)
     {
         var updated = source.Tasks.FirstOrDefault(item => item.TaskId == taskId)
             ?? throw new InvalidDataException($"Parallel worker checkpoint lost task {taskId}.");
         var index = target.Tasks.FindIndex(item => item.TaskId == taskId);
         if (index < 0) throw new InvalidDataException($"Parallel worker task {taskId} is missing from the owner checkpoint.");
         target.Tasks[index] = updated;
+        if (target.Correction is null || source.Correction is null)
+            return false;
+        if (runtimePolicy is null)
+            throw new InvalidDataException("A correction checkpoint is missing its frozen runtime policy.");
+        target.Correction = CorrectionTracePolicy.Merge(target.Correction, source.Correction);
+        CorrectionTracePolicy.EvaluateCompletion(
+            target.Correction,
+            runtimePolicy,
+            goal,
+            target.Correction.Completion.ModifiedArtifacts.Count > 0);
+        return true;
     }
 
     /// <summary>
@@ -1735,6 +1858,20 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
 
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (task.IsSpacePreparation)
+            {
+                if (task.ToolTurns.FirstOrDefault(turn => turn.IsSpaceWorktreeProvisioning && turn.ResultJson is not null) is { } failedWorktree
+                    && (failedWorktree.ToolSuccess == false || failedWorktree.DispatchStatus != ToolDispatchStatus.Completed))
+                    return FailedToolTask(checkpoint, task, worker, RunErrorTaxonomy.ToolError, "The requested worktree could not be prepared; task execution stopped.", failedWorktree.ToolId);
+                if (QueueSpaceWorktree(configuration, checkpoint, task))
+                    checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "space-worktree-requested", cancellationToken).ConfigureAwait(false);
+                checkpoint.SpacePreparationComplete = SpacePreparationReady(configuration, checkpoint);
+                if (checkpoint.SpacePreparationComplete && configuration.SpaceOptions?.WorkflowModeVersionId is not null)
+                {
+                    var prepared = BuildWorkerStepResult(task, worker.Id, "Spatial preparation completed: confirmed specifications and execution isolation are ready.\nTASK_OUTCOME: completed");
+                    return new ToolTaskExecutionResult(checkpoint, false, new TaskExecutionResult(task.TaskId, worker.Id, "completed", prepared));
+                }
+            }
             // A hard insert that arrived while a tool call ran, or between rounds (todo D2): the calls
             // the model asked for that have not started are not run, and the next turn reads the
             // steering. A call already running was left to finish — its outcome must stay known.
@@ -1745,6 +1882,12 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             // may contain multiple calls, but each call gets its own durable
             // prepare/resume boundary and approval decision.
             var pendingTurn = task.ToolTurns.FirstOrDefault(item => string.IsNullOrWhiteSpace(item.ResultJson));
+            if (pendingTurn is not null && SpaceToolRefusal(configuration, checkpoint, task, pendingTurn) is { } refusal)
+            {
+                checkpoint = await FeedToolFailureBackAsync(run, task, pendingTurn, RunErrorTaxonomy.InvalidToolArguments,
+                    refusal, checkpoint, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
             if (pendingTurn is not null && CoreVirtualToolPolicy.IsTaskWait(pendingTurn.ToolId))
             {
                 // task_wait is executed here, not by the dispatcher: it reads and parks the task
@@ -1758,6 +1901,13 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             {
                 // plan_update is state on the task node, so the engine answers it in place.
                 checkpoint = await HandlePlanUpdateAsync(run, checkpoint, task, pendingTurn, descriptors, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            if (pendingTurn is not null && CoreVirtualToolPolicy.IsCorrectionTrace(pendingTurn.ToolId))
+            {
+                var correction = await HandleCorrectionTraceAsync(run, configuration, checkpoint, pendingTurn, cancellationToken).ConfigureAwait(false);
+                checkpoint = correction.Checkpoint;
+                if (correction.Parked) return new ToolTaskExecutionResult(checkpoint, Waiting: false, Result: null);
                 continue;
             }
             if (pendingTurn is not null)
@@ -1971,13 +2121,41 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 pendingTurn.ResultJson = resultJson;
                 pendingTurn.DispatchStatus = ToolDispatchStatus.Completed;
                 pendingTurn.ToolSuccess = snapshot?.ToolSuccess;
+                if (pendingTurn.ToolSuccess != false)
+                    checkpoint = await RecordSpaceToolResultAsync(run, configuration, checkpoint, task, pendingTurn, cancellationToken).ConfigureAwait(false);
                 if (pendingTurn.ToolSuccess == false)
                 {
                     pendingTurn.ErrorCategory = RunErrorTaxonomy.ToolError;
                 }
+                if (checkpoint.Correction is not null
+                    && CorrectionRuntimePolicy.IsStructuredInvestigation(configuration.RuntimePolicy))
+                {
+                    var frozenTool = configuration.ToolManifest.FirstOrDefault(item =>
+                        string.Equals(item.Id, pendingTurn.ToolId, StringComparison.OrdinalIgnoreCase));
+                    CorrectionTracePolicy.RecordToolFact(
+                        checkpoint.Correction,
+                        pendingTurn.ToolId,
+                        pendingTurn.ArgumentsJson,
+                        new ToolDispatchResultDto
+                        {
+                            Status = pendingTurn.ToolSuccess == false ? "failed" : "completed",
+                            ExecutionId = pendingTurn.ExecutionId,
+                            Result = dispatch.Result,
+                        },
+                        frozenTool?.MutatesWorkspace ?? WorkspaceToolCatalog.MutatingMembers([pendingTurn.ToolId]).Count > 0,
+                        task.WorkerHandle,
+                        snapshot?.WorkspaceSnapshotId);
+                    CorrectionTracePolicy.EvaluateCompletion(
+                        checkpoint.Correction,
+                        configuration.RuntimePolicy!,
+                        checkpoint.UserGoal,
+                        checkpoint.Correction.Completion.ModifiedArtifacts.Count > 0);
+                }
                 task.PendingToolExecutionId = null;
                 task.PendingToolApprovalId = null;
                 checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "tool-result", cancellationToken).ConfigureAwait(false);
+                if (checkpoint.Correction is not null)
+                    await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -2003,7 +2181,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                         task.ToolTurns.Count,
                         configuration.Tools.MaxToolCalls,
                         task.TokensUsed,
-                        configuration.Context.DefaultTokenBudget,
+                        configuration.Context.EffectiveTaskTokenBudget,
                         Maf18RuntimeAdapter.BudgetTokens(checkpoint.ModelUsage),
                         configuration.Context.RunTokenBudget,
                         task.ToolTurns
@@ -2090,7 +2268,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                         Iteration = task.ToolRounds - 1,
                         MaxIterations = roundLimit,
                         TokensUsed = task.TokensUsed,
-                        TokenBudget = configuration.Context.DefaultTokenBudget,
+                        TokenBudget = configuration.Context.EffectiveTaskTokenBudget,
                         ToolCallCount = task.ToolTurns.Count,
                         MaxToolCalls = configuration.Tools.MaxToolCalls,
                         // Repeat detection only inspects the trailing run, so the tail
@@ -2189,6 +2367,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         var catalog = _services.GetRequiredService<IFrozenToolManifestCatalog>();
         var authorized = await catalog.ListAuthorizedAsync(
             Guid.Parse(run.RunId), task.TaskId, worker.Id, cancellationToken).ConfigureAwait(false);
+        if (configuration.SpaceOptions is not null)
+            authorized = authorized.Where(entry => !SpaceCompositionPolicy.IsWorktreeManagement(entry.Id)).ToArray();
 
         if (task.RequiredTools.Count == 0)
         {
@@ -2322,6 +2502,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             {
                 task_id = task.TaskId,
                 task_key = task.TaskKey,
+                title = task.Title,
                 handle = task.WorkerHandle,
                 requested_agent = task.RequestedAgent,
                 agent_slug = selected.Agent.Id,
@@ -2582,13 +2763,14 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         string? closeoutPrompt = null)
     {
         var workerDefinition = GetAssignedWorkerDefinition(configuration, task);
-        var context = await BuildContextAsync(run, configuration, workerDefinition.Id,
-            $"Task: {task.Title}\nDescription: {task.Description}\nSuccess criteria: {string.Join("; ", task.SuccessCriteria)}"
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), workerDefinition,
+            WithSpaceContext(checkpoint, $"Task: {task.Title}\nDescription: {task.Description}\nSuccess criteria: {string.Join("; ", task.SuccessCriteria)}"
                 + (task.WriteScope is { Count: > 0 } scope
                     ? $"\nWrite scope (reserved for you; change files only inside it — changes elsewhere are reported to the reviewer): {string.Join("; ", scope)}"
-                    : string.Empty),
+                    : string.Empty)),
             cancellationToken).ConfigureAwait(false);
-        var assembly = await AssemblePromptAsync(configuration, workerDefinition, context, cancellationToken).ConfigureAwait(false);
+        var promptConfiguration = SpacePromptConfiguration(configuration, checkpoint);
+        var assembly = await AssemblePromptAsync(promptConfiguration, workerDefinition, context, cancellationToken).ConfigureAwait(false);
         var agent = new AgentDefinition
         {
             Id = worker.Id,
@@ -2605,7 +2787,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             ? "\n\n" + BuildDispatchRosterSection(DispatchRosterOf(configuration))
             : string.Empty;
         return await new ExecutionAgent(CreateModelFactory(configuration, checkpoint, workerDefinition,
-            worker.Id, worker.ParentInstanceId, task: task), _logger).GetNextTurnAsync(
+            worker.Id, worker.ParentInstanceId, AnswerStreaming.WorkLayer, task: task), _logger).GetNextTurnAsync(
             CreateRunContext(run, checkpoint),
             agent,
             ToPlannedTask(task),
@@ -3097,7 +3279,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         FrozenGraph? graph,
         DurableTaskNode task)
     {
-        if (graph is not { Tier: FrozenGraphTiers.SoloDispatch }) return null;
+        if (graph is null || graph.Tier != FrozenGraphTiers.SoloDispatch && !task.IsSpacePreparation) return null;
         if (string.IsNullOrWhiteSpace(task.WorkerAgentSlug)) return null;
         if (!string.Equals(task.WorkerAgentSlug, graph.ConversationTemplateSlug, StringComparison.OrdinalIgnoreCase)) return null;
         var master = configuration.OperationAgents.SingleOrDefault(agent =>
@@ -3122,16 +3304,17 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
     /// </summary>
     private static List<DurableTaskNode> BuildSoloMasterTask(
         FrozenRunConfigurationV1 configuration,
-        FullDuplexCheckpointV1 checkpoint)
+        FullDuplexCheckpointV1 checkpoint,
+        bool isWorkflowPreparation = false)
     {
         var master = RequiredConversationAgent(configuration);
         var task = new DurableTaskNode
         {
             TaskId = Guid.NewGuid(),
-            TaskKey = "solo",
+            TaskKey = isWorkflowPreparation ? "space-preparation" : "solo",
             Title = checkpoint.UserGoal,
             Description = null,
-            SuccessCriteria = ["The goal is satisfied and the answer reports what what actually happened."],
+            SuccessCriteria = isWorkflowPreparation ? [] : ["The goal is satisfied and the answer reports what what actually happened."],
             Dependencies = [],
             RequiredCapabilities = master.Capabilities.ToList(),
             RequiredTools = [],
@@ -3185,11 +3368,13 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         FrozenRunConfigurationV1 configuration,
         RuntimeAgentDefinition definition,
         ContextPack context,
-        CancellationToken cancellationToken) =>
-        await _promptAssembler.AssembleAsync(new FrozenPromptAssemblyRequest(
+        CancellationToken cancellationToken)
+    {
+        var instructions = definition.SystemPrompt + (configuration.SpaceOptions is { } options ? SpaceCompositionPolicy.Instructions(options) : "");
+        return await _promptAssembler.AssembleAsync(new FrozenPromptAssemblyRequest(
             definition.Id,
             context,
-            definition.SystemPrompt,
+            instructions,
             definition.AgentVersionId,
             definition.VersionContentHash,
             definition.PromptPipelineId,
@@ -3199,6 +3384,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         {
             Workspace = configuration.Workspace
         }, cancellationToken).ConfigureAwait(false);
+    }
 
     private IAgentChatClientFactory CreateModelFactory(
         FrozenRunConfigurationV1 configuration,
@@ -3206,7 +3392,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         RuntimeAgentDefinition definition,
         Guid? instanceId,
         Guid? parentInstanceId,
-        bool streamAnswer = false,
+        AnswerStreaming streaming = AnswerStreaming.None,
         bool observeOutput = true,
         DurableTaskNode? task = null,
         bool interruptible = true)
@@ -3227,7 +3413,14 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                     return;
                 // These are provider-produced output projections, never prompts or tool
                 // arguments. Lifecycle events and tool dispatch share this journal clock.
-                if (frame.Kind != "delta" || frame.Channel == "reasoning")
+                // A task worker's text is journaled too: Solo's master answers its task before
+                // the meeting writes the reply, and without its words the turn showed nothing
+                // until then. The conversation's own answer streams on the run stream instead.
+                // A call that carries a task is producing work in progress, whatever agent it
+                // runs as: in solo dispatch the meeting agent also does the work, and its prose
+                // is then the visible activity rather than the answer. Reasoning is always
+                // journaled so the activity feed can show what the agent is thinking.
+                if (frame.Kind != "delta" || frame.Channel == "reasoning" || task is not null)
                     await AppendEventAsync(checkpoint.RunId, $"model.output.{frame.Kind}",
                         "Model output update.", new
                         {
@@ -3238,10 +3431,24 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                             instance_id = instanceId, task_id = task?.TaskId, handle = task?.WorkerHandle,
                             channel = frame.Channel, delta = frame.Delta
                         }, ct).ConfigureAwait(false);
+                // The answer is one draft: streaming appends to it, and a path that answers
+                // without a model sets it whole. Finalization publishes whatever it still holds,
+                // which is why no second authoritative "delta" frame is needed.
+                // Only the answer layer owns the draft: work-layer prose is visible in the
+                // activity feed, but it must never become the conversation's answer.
+                var draft = streaming == AnswerStreaming.AnswerLayer
+                    ? _answerDrafts.GetOrAdd(checkpoint.RunId, _ => new AnswerDraft())
+                    : null;
+                var delta = frame.Kind == "delta" && frame.Channel == "text"
+                    ? draft?.Append(frame.Delta ?? string.Empty)
+                    : null;
                 // An answer the user cut off is withdrawn like a failed one; the redone step streams anew.
-                if (streamAnswer && (frame.Kind is "started" or "failed" or "interrupted" || frame.Channel == "text"))
-                    await _lifecycle.AppendRunStreamAsync(checkpoint.RunId.ToString(), new DurableRunStreamAppend(
-                        checkpoint.TurnId, frame.Kind == "interrupted" ? "answer.failed" : $"answer.{frame.Kind}", Delta: frame.Delta), ct).ConfigureAwait(false);
+                if (streaming == AnswerStreaming.AnswerLayer && (frame.Kind is "started" or "failed" or "interrupted" || frame.Channel == "text"))
+                {
+                    await PublishRunStreamAsync(checkpoint.RunId.ToString(), new DurableRunStreamAppend(
+                        checkpoint.TurnId, frame.Kind == "interrupted" ? "answer.failed" : $"answer.{frame.Kind}", Delta: delta ?? frame.Delta), ct).ConfigureAwait(false);
+                    if (frame.Kind == "delta" && frame.Channel == "text") draft?.MarkPublished();
+                }
             } : null,
             // Only calls whose step the engine redoes may be cut off: the operations that run
             // after an answer (observeOutput: false) are not.
@@ -4011,7 +4218,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 calls_this_round = model.Calls.Count,
                 calls_total = task.ToolTurns.Count + model.Calls.Count,
                 task_tokens_used = task.TokensUsed,
-                task_token_budget = configuration.Context.DefaultTokenBudget,
+                task_token_budget = configuration.Context.EffectiveTaskTokenBudget,
                 run_tokens_used = Maf18RuntimeAdapter.BudgetTokens(checkpoint.ModelUsage),
                 run_token_budget = configuration.Context.RunTokenBudget
             }, cancellationToken, taskId: task.TaskId, idempotencyKey: idempotencyKey).ConfigureAwait(false);
@@ -4050,7 +4257,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 calls_issued = task.ToolTurns.Count,
                 dropped_calls = model.Calls.Count,
                 task_tokens_used = task.TokensUsed,
-                task_token_budget = configuration.Context.DefaultTokenBudget,
+                task_token_budget = configuration.Context.EffectiveTaskTokenBudget,
                 run_tokens_used = Maf18RuntimeAdapter.BudgetTokens(checkpoint.ModelUsage),
                 run_token_budget = configuration.Context.RunTokenBudget,
                 max_tool_calls = configuration.Tools.MaxToolCalls
@@ -4121,10 +4328,10 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 ValidateFrozenAgent(supervisorDefinition, "supervisor");
                 var supervisorInstance = await EnsureSupervisorAgentAsync(run, configuration, checkpoint, supervisorDefinition, cancellationToken).ConfigureAwait(false);
                 checkpoint.SupervisorAgentId = supervisorInstance.Id;
-                var context = await BuildContextAsync(run, configuration, supervisorDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-                var assembly = await AssemblePromptAsync(configuration, supervisorDefinition, context, cancellationToken).ConfigureAwait(false);
+                var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), supervisorDefinition, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+                var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), supervisorDefinition, context, cancellationToken).ConfigureAwait(false);
                 var supervisor = new SupervisionAgent(CreateModelFactory(configuration, checkpoint, supervisorDefinition,
-                    supervisorInstance.Id, supervisorInstance.ParentInstanceId), _logger);
+                    supervisorInstance.Id, supervisorInstance.ParentInstanceId, AnswerStreaming.None), _logger);
                 verdict = await supervisor.ReviewAsync(checkpoint.UserGoal, plans, results, checkpoint.SupervisionRound, assembly.Instructions, cancellationToken).ConfigureAwait(false);
                 checkpoint.ModelUsage = Maf18RuntimeAdapter.AddUsage(checkpoint.ModelUsage, supervisor.LastUsage);
             }
@@ -4141,17 +4348,36 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             }, cancellationToken).ConfigureAwait(false);
         }
         MapCriterionVerdicts(checkpoint, verdict);
-        verdict = EnforceTaskOutcomeFacts(
-            checkpoint.Tasks,
-            verdict,
-            checkpoint.SupervisionRound,
-            configuration.Supervision.MaxRevisionRounds);
-        verdict = EnforceCriterionFacts(
-            checkpoint.Tasks,
-            verdict,
-            checkpoint.SupervisionRound,
-            configuration.Supervision.MaxRevisionRounds,
-            requireSupervisorEvidence: !supervisionSkipped);
+        var correctionCompletionReady = CorrectionRuntimePolicy.Has(
+                configuration.RuntimePolicy,
+                CorrectionRuntimePolicy.CompletionContractFeature)
+            && checkpoint.Correction is not null
+            && CorrectionTracePolicy.EvaluateCompletion(
+                checkpoint.Correction,
+                configuration.RuntimePolicy!,
+                checkpoint.UserGoal,
+                checkpoint.Correction.Completion.ModifiedArtifacts.Count > 0) is null;
+        if (correctionCompletionReady)
+        {
+            verdict = new SupervisionVerdict(
+                SupervisionDecision.Pass,
+                verdict.Reasons.Append("Host correction completion is ready; task closeout status cannot override verified facts.").ToArray(),
+                []);
+        }
+        else
+        {
+            verdict = EnforceTaskOutcomeFacts(
+                checkpoint.Tasks,
+                verdict,
+                checkpoint.SupervisionRound,
+                configuration.Supervision.MaxRevisionRounds);
+            verdict = EnforceCriterionFacts(
+                checkpoint.Tasks,
+                verdict,
+                checkpoint.SupervisionRound,
+                configuration.Supervision.MaxRevisionRounds,
+                requireSupervisorEvidence: !supervisionSkipped);
+        }
         verdict = EnforceRevisionBudget(
             verdict,
             checkpoint.SupervisionRound,
@@ -4193,7 +4419,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             checkpoint.Phase = "awaiting_user";
             checkpoint.MeetingResponse = null;
             checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "supervision-escalated", cancellationToken).ConfigureAwait(false);
-            await PublishSupervisionReviewAsync(run, checkpoint, cancellationToken).ConfigureAwait(false);
+            await PublishSupervisionReviewAsync(run, configuration, checkpoint, cancellationToken).ConfigureAwait(false);
             await TrySetRunStatusAsync(run.RunId, "awaiting_user", "Supervision requires user review before this run can finish.", cancellationToken).ConfigureAwait(false);
             return checkpoint;
         }
@@ -4240,7 +4466,10 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             return await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "lane-escalation-parked", cancellationToken).ConfigureAwait(false);
         }
         checkpoint.Phase = "finalizing";
-        return await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "reviewed", cancellationToken).ConfigureAwait(false);
+        checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "reviewed", cancellationToken).ConfigureAwait(false);
+        if (correctionCompletionReady && checkpoint.Correction is not null)
+            await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
+        return checkpoint;
     }
 
     /// <summary>
@@ -4331,6 +4560,35 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         };
     }
 
+    internal static SupervisionReviewBrief BuildSupervisionReviewBrief(
+        IReadOnlyList<DurableTaskNode> tasks,
+        int revisionRound,
+        int maxRevisionRounds,
+        bool supervisorRequired,
+        bool supervisorAvailable)
+    {
+        var completed = tasks.Count(task => string.Equals(task.Status, "completed", StringComparison.Ordinal));
+        var blocked = tasks.Count(task => string.Equals(task.Status, "blocked", StringComparison.Ordinal));
+        var failed = tasks.Count(task => string.Equals(task.Status, "failed", StringComparison.Ordinal));
+        var pending = Math.Max(0, tasks.Count - completed - blocked - failed);
+        var requireSupervisorEvidence = supervisorRequired && supervisorAvailable;
+        var unmetCriteria = tasks
+            .Where(task => string.Equals(task.Status, "completed", StringComparison.Ordinal))
+            .Sum(task => task.SuccessCriteria.Count(criterion =>
+                !HasSatisfiedCriterionEvidence(task, criterion, revisionRound, requireSupervisorEvidence)));
+        return new SupervisionReviewBrief(
+            tasks.Count,
+            completed,
+            blocked,
+            failed,
+            pending,
+            unmetCriteria,
+            revisionRound,
+            maxRevisionRounds,
+            supervisorRequired,
+            supervisorAvailable);
+    }
+
     /// <summary>
     /// A completed status is only a claim. Every declared success criterion must
     /// have a satisfied verdict with non-empty evidence. Modes with a supervisor
@@ -4351,13 +4609,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             if (!string.Equals(task.Status, "completed", StringComparison.Ordinal)) continue;
             foreach (var criterion in task.SuccessCriteria)
             {
-                var candidates = task.CriteriaVerdicts
-                    .Where(item => string.Equals(item.Criterion, criterion, StringComparison.Ordinal));
-                candidates = requireSupervisorEvidence
-                    ? candidates.Where(item => string.Equals(item.ReviewedBy, "supervisor", StringComparison.Ordinal)
-                        && item.Round == revisionRound)
-                    : candidates.Where(item => item.ReviewedBy?.StartsWith("worker:", StringComparison.Ordinal) == true);
-                var latest = candidates.OrderBy(item => item.Round).LastOrDefault();
+                var latest = LatestCriterionVerdict(task, criterion, revisionRound, requireSupervisorEvidence);
                 if (latest is { Satisfied: true } && !string.IsNullOrWhiteSpace(latest.Evidence)) continue;
                 var source = requireSupervisorEvidence ? "supervisor" : "worker";
                 var detail = latest is null
@@ -4398,6 +4650,31 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             Reasons = reasons,
             ReviseTaskIndexes = []
         };
+    }
+
+    private static CriterionVerdict? LatestCriterionVerdict(
+        DurableTaskNode task,
+        string criterion,
+        int revisionRound,
+        bool requireSupervisorEvidence)
+    {
+        var candidates = task.CriteriaVerdicts
+            .Where(item => string.Equals(item.Criterion, criterion, StringComparison.Ordinal));
+        candidates = requireSupervisorEvidence
+            ? candidates.Where(item => string.Equals(item.ReviewedBy, "supervisor", StringComparison.Ordinal)
+                && item.Round == revisionRound)
+            : candidates.Where(item => item.ReviewedBy?.StartsWith("worker:", StringComparison.Ordinal) == true);
+        return candidates.OrderBy(item => item.Round).LastOrDefault();
+    }
+
+    private static bool HasSatisfiedCriterionEvidence(
+        DurableTaskNode task,
+        string criterion,
+        int revisionRound,
+        bool requireSupervisorEvidence)
+    {
+        var latest = LatestCriterionVerdict(task, criterion, revisionRound, requireSupervisorEvidence);
+        return latest is { Satisfied: true } && !string.IsNullOrWhiteSpace(latest.Evidence);
     }
 
     internal static SupervisionVerdict EnforceRevisionBudget(
@@ -4445,8 +4722,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         checkpoint.PlannerAgentId = author.Id;
         var plannerDefinition = RequiredConversationAgent(configuration);
 
-        var context = await BuildContextAsync(run, configuration, plannerDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var assembly = await AssemblePromptAsync(configuration, plannerDefinition, context, cancellationToken).ConfigureAwait(false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), plannerDefinition, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), plannerDefinition, context, cancellationToken).ConfigureAwait(false);
         var instructions = SupervisionReplanInstructions(checkpoint, assembly.Instructions, verdict, reviseIndexes);
         // Revise indexes address the pre-replan list, which the merge below
         // replaces: capture the flagged keys now so they can be forced back to
@@ -4464,7 +4741,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             {
                 var contextForPlanner = CreateRunContext(run, checkpoint);
                 var planner = new PlanningAgent(CreateModelFactory(configuration, checkpoint, plannerDefinition,
-                    checkpoint.PlannerAgentId, null), _logger);
+                    checkpoint.PlannerAgentId, null, AnswerStreaming.None), _logger);
                 var instructionsForAttempt = attempt == 0
                     ? PlannerInstructions(checkpoint, instructions)
                     : PlannerInstructions(checkpoint, instructions) + BuildPlannerRetryHint(lastError, replanParseError);
@@ -4589,8 +4866,11 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         CancellationToken cancellationToken)
     {
         var meetingDefinition = RequiredConversationAgent(configuration);
-        var context = await BuildContextAsync(run, configuration, meetingDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var factory = CreateModelFactory(configuration, checkpoint, meetingDefinition, checkpoint.MeetingAgentId, null);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), meetingDefinition, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        // An interaction reply is answered to the person, so it streams like the meeting answer
+        // does: without this the follow-up path emitted no answer.started/delta at all and the
+        // visible reply only appeared when the final delta landed.
+        var factory = CreateModelFactory(configuration, checkpoint, meetingDefinition, checkpoint.MeetingAgentId, null, AnswerStreaming.AnswerLayer);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable)
         {
@@ -4598,7 +4878,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 RunErrorTaxonomy.ModelUnavailable,
                 resolution.Error ?? "Chat route is unavailable.");
         }
-        var assembly = await AssemblePromptAsync(configuration, meetingDefinition, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), meetingDefinition, context, cancellationToken).ConfigureAwait(false);
 
         var targetSummary = "No active target run.";
         if (checkpoint.TargetRunId is { } targetRunId)
@@ -4708,15 +4988,44 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
 
     // The decision evidence must be durable before the externally visible waiting status.
     // Recovery uses the same key if the host stopped between checkpoint/event/status writes.
-    private Task PublishSupervisionReviewAsync(RunState run, FullDuplexCheckpointV1 checkpoint, CancellationToken ct) =>
-        AppendEventAsync(Guid.Parse(run.RunId), "supervision.user_review.requested",
+    private Task PublishSupervisionReviewAsync(
+        RunState run,
+        FrozenRunConfigurationV1 configuration,
+        FullDuplexCheckpointV1 checkpoint,
+        CancellationToken ct,
+        IReadOnlyList<string>? options = null)
+    {
+        var supervisorRequired = configuration.Supervision.RequiredBeforeFinal;
+        var supervisorAvailable = configuration.OperationAgents.Any(agent =>
+            agent.Enabled && string.Equals(agent.Id, "supervisor", StringComparison.Ordinal));
+        var brief = BuildSupervisionReviewBrief(
+            checkpoint.Tasks,
+            checkpoint.SupervisionRound,
+            configuration.Supervision.MaxRevisionRounds,
+            supervisorRequired,
+            supervisorAvailable);
+        return AppendEventAsync(Guid.Parse(run.RunId), "supervision.user_review.requested",
             "Supervision escalated the run and is waiting for a user decision.", new
             {
                 run_id = run.RunId,
                 decision = "escalate",
                 reasons = checkpoint.SupervisionReasons,
-                options = new[] { "continue", "correct", "cancel" }
+                options = options ?? new[] { "continue", "correct", "cancel" },
+                brief = new
+                {
+                    total_tasks = brief.TotalTasks,
+                    completed_tasks = brief.CompletedTasks,
+                    blocked_tasks = brief.BlockedTasks,
+                    failed_tasks = brief.FailedTasks,
+                    pending_tasks = brief.PendingTasks,
+                    unmet_criteria = brief.UnmetCriteria,
+                    revision_round = brief.RevisionRound,
+                    max_revision_rounds = brief.MaxRevisionRounds,
+                    supervisor_required = brief.SupervisorRequired,
+                    supervisor_available = brief.SupervisorAvailable
+                }
             }, ct, idempotencyKey: $"run:{run.RunId}:supervision-review:{checkpoint.PlanRevision}:{checkpoint.SupervisionRound}");
+    }
 
     private async Task FinalizeAsync(
         RunState run,
@@ -4725,12 +5034,63 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         CancellationToken cancellationToken)
     {
         var runId = Guid.Parse(run.RunId);
+        var correctionCompletionReady = false;
+
+        if (CorrectionRuntimePolicy.Has(configuration.RuntimePolicy, CorrectionRuntimePolicy.CompletionContractFeature)
+            && checkpoint.Correction is not null)
+        {
+            var correctionRevisionBefore = checkpoint.Correction.Revision;
+            var unresolved = CorrectionTracePolicy.EvaluateCompletion(
+                checkpoint.Correction,
+                configuration.RuntimePolicy!,
+                checkpoint.UserGoal,
+                checkpoint.Correction.Completion.ModifiedArtifacts.Count > 0);
+            correctionCompletionReady = unresolved is null;
+            if (correctionCompletionReady && checkpoint.Correction.Revision != correctionRevisionBefore)
+            {
+                checkpoint = await SaveCheckpointAsync(
+                    checkpoint,
+                    checkpoint.CheckpointRevision,
+                    "correction-completion-ready",
+                    cancellationToken).ConfigureAwait(false);
+                await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
+            }
+            if (unresolved is not null)
+            {
+                checkpoint.Phase = "awaiting_user";
+                checkpoint.MeetingResponse = null;
+                var userAuthority = checkpoint.Correction.Completion.Requirement == "user";
+                checkpoint.Correction.Status = userAuthority ? "awaiting_user" : "blocked";
+                if (!userAuthority)
+                {
+                    checkpoint.SupervisionDecision = "escalate";
+                    checkpoint.UserAcceptedIncompleteOutcome = false;
+                    checkpoint.SupervisionReasons = checkpoint.SupervisionReasons
+                        .Append($"Correction completion contract blocked: {unresolved}")
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList();
+                }
+                checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "correction-completion-blocked", cancellationToken).ConfigureAwait(false);
+                await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
+                await TrySetRunStatusAsync(run.RunId, "awaiting_user", unresolved, cancellationToken).ConfigureAwait(false);
+                if (!userAuthority)
+                {
+                    await PublishSupervisionReviewAsync(
+                        run,
+                        configuration,
+                        checkpoint,
+                        cancellationToken,
+                        ["correct", "cancel"]).ConfigureAwait(false);
+                }
+                return;
+            }
+        }
 
         // Defensive finalization gate for legacy or partially committed checkpoints.
         // Unless the user explicitly accepted an incomplete outcome, finalization
         // requires a resolved pass/skipped decision plus completed tasks and evidence
         // for every success criterion. A corrupted phase cannot manufacture success.
-        if (!checkpoint.UserAcceptedIncompleteOutcome)
+        if (!checkpoint.UserAcceptedIncompleteOutcome && !correctionCompletionReady)
         {
             var supervisorRequired = configuration.Supervision.RequiredBeforeFinal
                 && configuration.OperationAgents.Any(agent =>
@@ -4785,7 +5145,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             }
             await PersistRunEvidenceAsync(runId, run, checkpoint, cancellationToken).ConfigureAwait(false);
             var meetingDefinition = RequiredConversationAgent(configuration);
-            var context = await BuildContextAsync(run, configuration, meetingDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
+            var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), meetingDefinition, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
             try
             {
                 checkpoint.MeetingResponse = await GenerateMeetingResponseAsync(configuration, checkpoint, meetingDefinition, context, cancellationToken).ConfigureAwait(false);
@@ -4879,11 +5239,25 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             return;
         }
 
-        await _lifecycle.AppendRunStreamAsync(run.RunId, new DurableRunStreamAppend(
-            checkpoint.TurnId,
-            "delta",
-            Delta: meetingResponse,
-            IdempotencyKey: $"run:{run.RunId}:turn:{checkpoint.TurnId}:meeting:delta:0"), cancellationToken).ConfigureAwait(false);
+        // The answer is published once. A run whose meeting call streamed has already shown it
+        // frame by frame, so republishing the whole text as a second authoritative frame was
+        // pure duplication (messages, "delta" and the accumulated frames all held the same
+        // bytes) and forced the client's provisional/replace state machine. Only a path that
+        // never streamed — an evidence fallback or a status query — still has to publish, and it
+        // publishes as the same "answer.delta" kind so the client has a single shape to append.
+        // A path that never called a model (an evidence fallback, a status query, or a
+        // clarification) has no draft at all. Create one here: the answer still has to reach the
+        // client, and a null draft must not be read as "already streamed".
+        var answerDraft = _answerDrafts.TryRemove(runId, out var produced) ? produced : new AnswerDraft();
+        if (!answerDraft.PublishedAnyFrame && !string.IsNullOrEmpty(meetingResponse))
+        {
+            answerDraft.SetWhole(meetingResponse);
+            await PublishRunStreamAsync(run.RunId, new DurableRunStreamAppend(
+                checkpoint.TurnId,
+                "answer.delta",
+                Delta: meetingResponse,
+                IdempotencyKey: $"run:{run.RunId}:turn:{checkpoint.TurnId}:meeting:answer.delta:0"), cancellationToken).ConfigureAwait(false);
+        }
 
         if (checkpoint.AssistantMessageId is null)
         {
@@ -4905,7 +5279,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             character_count = meetingResponse.Length,
             supervision_decision = checkpoint.SupervisionDecision
         }, cancellationToken).ConfigureAwait(false);
-        await _lifecycle.AppendRunStreamAsync(run.RunId, new DurableRunStreamAppend(
+        await PublishRunStreamAsync(run.RunId, new DurableRunStreamAppend(
             checkpoint.TurnId,
             "done",
             checkpoint.AssistantMessageId,
@@ -4917,6 +5291,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         await EvaluateAndDispatchOperationsAsync(OperationalTriggerPoint.RunFinalized, run, configuration, checkpoint, cancellationToken).ConfigureAwait(false);
         await _instances.ReleaseRunInstancesAsync(runId, cancellationToken).ConfigureAwait(false);
         await ReleaseRunLeasesAsync(runId, cancellationToken).ConfigureAwait(false);
+        if (_services.GetService<IToolExecutionContextLifecycle>() is { } contexts) await contexts.ReleaseAsync(runId.ToString(), cancellationToken).ConfigureAwait(false);
         await SetRunMembersOfflineAsync(runId, cancellationToken).ConfigureAwait(false);
     }
 
@@ -4936,7 +5311,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
     {
         var revision = await _conversations.GetContextRevisionAsync(checkpoint.SessionId, cancellationToken).ConfigureAwait(false);
         await _conversations.CompleteTurnAsync(checkpoint.TurnId, runId, null, revision, "cancelled", cancellationToken).ConfigureAwait(false);
-        await _lifecycle.AppendRunStreamAsync(runId.ToString(), new DurableRunStreamAppend(
+        await PublishRunStreamAsync(runId.ToString(), new DurableRunStreamAppend(
             checkpoint.TurnId,
             "done",
             FinishReason: "cancelled",
@@ -4961,7 +5336,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
     {
         var revision = await _conversations.GetContextRevisionAsync(checkpoint.SessionId, cancellationToken).ConfigureAwait(false);
         await _conversations.CompleteTurnAsync(checkpoint.TurnId, runId, null, revision, "failed", cancellationToken).ConfigureAwait(false);
-        await _lifecycle.AppendRunStreamAsync(runId.ToString(), new DurableRunStreamAppend(
+        await PublishRunStreamAsync(runId.ToString(), new DurableRunStreamAppend(
             checkpoint.TurnId,
             "error",
             ErrorCategory: category,
@@ -5222,8 +5597,13 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         }
     }
 
-    private async Task<ContextPack> BuildContextAsync(RunState run, FrozenRunConfigurationV1 config, string agentId, string taskContext, CancellationToken cancellationToken)
+    private async Task<ContextPack> BuildContextAsync(RunState run, FrozenRunConfigurationV1 config, RuntimeAgentDefinition agentDefinition, string taskContext, CancellationToken cancellationToken)
     {
+        var agentId = agentDefinition.Id;
+        var definitionId = agentDefinition.AgentDefinitionId;
+        var toolContext = config.ToolConfiguration is { } tools
+            ? definitionId is { } id ? tools.AgentContexts.TryGetValue(id, out var selected) ? selected : throw new UnauthorizedAccessException("The Agent definition is absent from the frozen tool configuration.") : tools.SharedContext
+            : null;
         var pack = await _contextProvider.BuildContextAsync(new ContextBuildRequest(
             run.SessionId,
             run.RunId,
@@ -5238,6 +5618,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             // Same rule as the prompt assembly: the root comes from the freeze, so the context
             // builder reads the project's own instructions from the directory this run was granted.
             Workspace = config.Workspace,
+            ToolExecutionContext = toolContext,
+            AllowedToolIds = agentDefinition.AllowedTools,
         }, cancellationToken).ConfigureAwait(false);
         return await WithOpenReportsAsync(run, config, agentId, pack, cancellationToken).ConfigureAwait(false);
     }
@@ -5292,10 +5674,10 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         ContextPack context,
         CancellationToken cancellationToken)
     {
-        var factory = CreateModelFactory(configuration, checkpoint, meetingDefinition, checkpoint.MeetingAgentId, null, streamAnswer: true);
+        var factory = CreateModelFactory(configuration, checkpoint, meetingDefinition, checkpoint.MeetingAgentId, null, AnswerStreaming.AnswerLayer);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable) throw new InvalidOperationException(resolution.Error ?? "Chat route is unavailable.");
-        var assembly = await AssemblePromptAsync(configuration, meetingDefinition, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), meetingDefinition, context, cancellationToken).ConfigureAwait(false);
         var escalation = checkpoint.SupervisionDecision == "escalate"
             ? "\n\nIMPORTANT: supervision escalated this run. Explain the unresolved decision clearly and ask the user for direction."
             : string.Empty;
@@ -5762,7 +6144,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             return;
         }
 
-        var context = await BuildContextAsync(run, configuration, match.Agent.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), match.Agent, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
         if (context.EstimatedTokens < configuration.Triggers.ContextTokenThreshold)
         {
             await AppendEventAsync(runId, "context.compaction.skipped", "Compression skipped: context is below the token threshold.", new
@@ -5777,10 +6159,10 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             return;
         }
 
-        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, observeOutput: false, interruptible: false);
+        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, AnswerStreaming.None, observeOutput: false, interruptible: false);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable) throw new InvalidOperationException(resolution.Error ?? "Chat route is unavailable.");
-        var assembly = await AssemblePromptAsync(configuration, match.Agent, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), match.Agent, context, cancellationToken).ConfigureAwait(false);
         var evidence = string.Join("\n", context.Evidence.Select(item => $"[{item.Source}] {item.Content}"));
         var instructions = assembly.Instructions
             + "\n\nYou are the context compression agent. Compress the session context into a structured summary with these sections: 当前目标 / 关键约束 / 已完成事项 / 待处理事项 / 重要结论 / 风险点. Preserve the current goal and constraints exactly, keep approval conclusions, and never invent new facts.";
@@ -5843,11 +6225,11 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         CancellationToken cancellationToken)
     {
         var runId = Guid.Parse(run.RunId);
-        var context = await BuildContextAsync(run, configuration, match.Agent.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, observeOutput: false, interruptible: false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), match.Agent, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, AnswerStreaming.None, observeOutput: false, interruptible: false);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable) throw new InvalidOperationException(resolution.Error ?? "Chat route is unavailable.");
-        var assembly = await AssemblePromptAsync(configuration, match.Agent, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), match.Agent, context, cancellationToken).ConfigureAwait(false);
         var taskSummary = checkpoint.Tasks.Count == 0
             ? "(no task graph yet)"
             : string.Join("\n", checkpoint.Tasks.Select(item =>
@@ -5954,11 +6336,11 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         }
 
         var runId = Guid.Parse(run.RunId);
-        var context = await BuildContextAsync(run, configuration, match.Agent.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, observeOutput: false, interruptible: false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), match.Agent, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, AnswerStreaming.None, observeOutput: false, interruptible: false);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable) throw new InvalidOperationException(resolution.Error ?? "Chat route is unavailable.");
-        var assembly = await AssemblePromptAsync(configuration, match.Agent, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), match.Agent, context, cancellationToken).ConfigureAwait(false);
         var evidence = string.Join("\n", checkpoint.Tasks.Select(item =>
             $"- [{item.ResultStatus ?? item.Status}] {item.ResultSummary}"));
         var instructions = assembly.Instructions
@@ -6093,11 +6475,11 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         if (!touchedGit) return;
 
         var runId = Guid.Parse(run.RunId);
-        var context = await BuildContextAsync(run, configuration, match.Agent.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
-        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, observeOutput: false, interruptible: false);
+        var context = await BuildContextAsync(run, SpacePromptConfiguration(configuration, checkpoint), match.Agent, WithSpaceContext(checkpoint, checkpoint.UserGoal), cancellationToken).ConfigureAwait(false);
+        var factory = CreateModelFactory(configuration, checkpoint, match.Agent, null, null, AnswerStreaming.None, observeOutput: false, interruptible: false);
         var resolution = await factory.ResolveChatAsync("chat", cancellationToken).ConfigureAwait(false);
         if (!resolution.IsAvailable) throw new InvalidOperationException(resolution.Error ?? "Chat route is unavailable.");
-        var assembly = await AssemblePromptAsync(configuration, match.Agent, context, cancellationToken).ConfigureAwait(false);
+        var assembly = await AssemblePromptAsync(SpacePromptConfiguration(configuration, checkpoint), match.Agent, context, cancellationToken).ConfigureAwait(false);
         var gitTasks = checkpoint.Tasks
             .Where(task => task.RequiredTools.Any(tool => tool.StartsWith("git_", StringComparison.OrdinalIgnoreCase))
                 || task.ToolTurns.Any(turn => turn.ToolId.StartsWith("git_", StringComparison.OrdinalIgnoreCase)))
@@ -6196,6 +6578,45 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
 
     private Task AppendEventAsync(Guid runId, string type, string summary, object payload, CancellationToken ct, Guid? taskId = null, string? idempotencyKey = null) =>
         _lifecycle.AppendEventAsync(runId, type, payload, summary, taskId: taskId, idempotencyKey: idempotencyKey, cancellationToken: ct);
+
+    /// <summary>
+    /// The one way a frame reaches a follower: write it durably, then publish the position.
+    ///
+    /// The order is load-bearing. Publishing after the write means a follower can never render a
+    /// token that a crash would lose, and it means the terminal frame is live only once the
+    /// record exists — so a reader that sees <c>done</c> can immediately re-read the session and
+    /// find the persisted answer. It also removes the need for the old "terminal status observed
+    /// but no terminal frame" repair loop, because the frame is published by the same code path
+    /// that wrote it, not discovered later by a poller.
+    ///
+    /// Awaiting the write keeps the existing back-pressure: a slow disk slows the stream rather
+    /// than building an unbounded queue of unpersisted text.
+    /// </summary>
+    private async Task<DurableRunStreamChunk> PublishRunStreamAsync(
+        string runId, DurableRunStreamAppend item, CancellationToken cancellationToken)
+    {
+        var chunk = await _lifecycle.AppendRunStreamAsync(runId, item, cancellationToken).ConfigureAwait(false);
+        if (_projection is not null && Guid.TryParse(runId, out var id))
+        {
+            // The durable row stores usage as JSON text; the live stream and the replay path
+            // must expose the same object shape or a client sees a string on the live frame and
+            // an object after reconnect.
+            object? usage = null;
+            if (!string.IsNullOrWhiteSpace(chunk.UsageJson))
+            {
+                try { usage = JsonSerializer.Deserialize<JsonElement>(chunk.UsageJson); }
+                catch (JsonException) { }
+            }
+            _projection.Publish(new RunStreamChunk(
+                id, chunk.TurnId, chunk.MessageId, chunk.Sequence, chunk.Kind, chunk.Delta,
+                usage, chunk.FinishReason, chunk.ErrorCategory,
+                chunk.SafeErrorMessage, chunk.CreatedAt));
+            // A terminal frame ends the run's live window; a follower drains it and then reads
+            // storage, which is where recovery already starts.
+            if (chunk.Kind is "done" or "error") _projection.Seal(id);
+        }
+        return chunk;
+    }
 
     private static bool IsTerminal(RunStatus status) => status is RunStatus.Completed or RunStatus.Failed or RunStatus.Cancelled;
 
@@ -6477,6 +6898,71 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 steps = steps.Select(step => new { step = step.Step, status = step.Status }).ToArray()
             }, cancellationToken, task.TaskId, idempotencyKey: $"plan-updated:{task.TaskId}:{turn.CallId}").ConfigureAwait(false);
         return checkpoint;
+    }
+
+    private async Task<(FullDuplexCheckpointV1 Checkpoint, bool Parked)> HandleCorrectionTraceAsync(
+        RunState run,
+        FrozenRunConfigurationV1 configuration,
+        FullDuplexCheckpointV1 checkpoint,
+        WorkerToolTurn turn,
+        CancellationToken cancellationToken)
+    {
+        var task = checkpoint.Tasks.FirstOrDefault(item => item.ToolTurns.Contains(turn));
+        if (task is null) return (checkpoint, false);
+        if (checkpoint.Correction is null)
+            return (await FeedToolFailureBackAsync(run, task, turn, RunErrorTaxonomy.InvalidToolArguments,
+                "This run has no correction trace.", checkpoint, cancellationToken).ConfigureAwait(false), false);
+        if (!TryParseJsonObject(turn.ArgumentsJson, out var arguments))
+        {
+            return (await FeedToolFailureBackAsync(run, task, turn, RunErrorTaxonomy.InvalidToolArguments,
+                "update_correction_trace needs a JSON object.", checkpoint, cancellationToken).ConfigureAwait(false), false);
+        }
+
+        var error = CorrectionTracePolicy.ApplyProposal(checkpoint.Correction, arguments, configuration.RuntimePolicy);
+        if (error is not null)
+        {
+            return (await FeedToolFailureBackAsync(run, task, turn, RunErrorTaxonomy.InvalidToolArguments,
+                error, checkpoint, cancellationToken).ConfigureAwait(false), false);
+        }
+
+        turn.ResultJson = JsonSerializer.Serialize(new
+        {
+            ok = true,
+            episode_id = checkpoint.Correction.EpisodeId,
+            revision = checkpoint.Correction.Revision,
+            phase = checkpoint.Correction.Phase,
+            trace = checkpoint.Correction.ToDto(),
+        });
+        turn.DispatchStatus = ToolDispatchStatus.Completed;
+        turn.ToolSuccess = true;
+        var pendingQuestion = checkpoint.Correction.OpenQuestions.LastOrDefault(question => question.Blocking && question.AnsweredAt is null);
+        if (pendingQuestion is not null)
+        {
+            checkpoint.Phase = "awaiting_user";
+            await TrySetRunStatusAsync(run.RunId, "awaiting_user", "Correction requires a user answer before it can continue.", cancellationToken).ConfigureAwait(false);
+        }
+        checkpoint = await SaveCheckpointAsync(checkpoint, checkpoint.CheckpointRevision, "correction-trace", cancellationToken).ConfigureAwait(false);
+        await AppendCorrectionTraceEventAsync(run, checkpoint.Correction, cancellationToken).ConfigureAwait(false);
+        if (pendingQuestion is not null)
+        {
+            await AppendEventAsync(Guid.Parse(run.RunId), "correction.question.requested",
+                "Correction requested a user answer.",
+                new { run_id = run.RunId, episode_id = checkpoint.Correction.EpisodeId, question = pendingQuestion.ToDto(), trace_revision = checkpoint.Correction.Revision },
+                cancellationToken, idempotencyKey: $"correction-question:{checkpoint.Correction.EpisodeId}:{pendingQuestion.Id}").ConfigureAwait(false);
+            return (checkpoint, true);
+        }
+        return (checkpoint, false);
+    }
+
+    private async Task AppendCorrectionTraceEventAsync(
+        RunState run,
+        CorrectionTraceState trace,
+        CancellationToken cancellationToken)
+    {
+        await AppendEventAsync(Guid.Parse(run.RunId), "correction.trace.updated",
+            "Correction trace updated.",
+            new { run_id = run.RunId, episode_id = trace.EpisodeId, revision = trace.Revision, trace = trace.ToDto() },
+            cancellationToken, idempotencyKey: $"correction-trace:{run.RunId}:{trace.EpisodeId}:{trace.Revision}").ConfigureAwait(false);
     }
 
     /// <summary>Parses plan_update arguments; returns the model-facing error, or null when the plan is valid.</summary>
@@ -7004,6 +7490,12 @@ internal sealed class FullDuplexCheckpointV1
     /// </summary>
     public bool GraphTierAnnounced { get; set; }
 
+    public bool SpacePreparationComplete { get; set; }
+    public string? SpaceWorktreePath { get; set; }
+    public List<SpaceSpecDocument> SpaceSpecDocuments { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CorrectionTraceState? Correction { get; set; }
+
     /// <summary>
     /// Set when a graph-tier (lane-less) approval expiry parks the run on the
     /// user-review escalation. Unlike a supervision escalation, a stray wake must
@@ -7021,6 +7513,7 @@ internal sealed record RecommendedCapability(string Skill, string Reason, string
 
 internal sealed class DurableTaskNode
 {
+    public bool IsSpacePreparation { get; set; }
     public Guid TaskId { get; init; }
     public string TaskKey { get; init; } = string.Empty;
     public string Title { get; init; } = string.Empty;
@@ -7157,6 +7650,18 @@ internal sealed class DurableTaskNode
     /// </summary>
     public List<CriterionVerdict> CriteriaVerdicts { get; set; } = [];
 }
+
+internal sealed record SupervisionReviewBrief(
+    int TotalTasks,
+    int CompletedTasks,
+    int BlockedTasks,
+    int FailedTasks,
+    int PendingTasks,
+    int UnmetCriteria,
+    int RevisionRound,
+    int MaxRevisionRounds,
+    bool SupervisorRequired,
+    bool SupervisorAvailable);
 
 /// <summary>One step of an agent's plan_update plan; status is pending, in_progress or completed.</summary>
 public sealed record TaskPlanStep(

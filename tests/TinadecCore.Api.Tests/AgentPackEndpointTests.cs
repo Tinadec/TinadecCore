@@ -170,7 +170,12 @@ public sealed class AgentPackEndpointTests
         Assert.True(planned.IsSuccessStatusCode || planned.StatusCode == HttpStatusCode.Conflict,
             $"interaction admission should not fail on validation: {planned.StatusCode}");
         var afterPlan = await GetSessionAsync(client, sessionId);
-        Assert.Equal(modeVersions["conversation.plan"], afterPlan.GetProperty("mode_version_id").GetGuid());
+        Assert.Equal(initial.GetProperty("mode_version_id").GetGuid(), afterPlan.GetProperty("mode_version_id").GetGuid());
+        if (planned.IsSuccessStatusCode)
+        {
+            var receipt = await planned.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(modeVersions["conversation.plan"], receipt.GetProperty("mode_version_id").GetGuid());
+        }
 
         // An explicit mode_version_id takes precedence over the session's binding.
         using var explicitMode = await client.PostAsJsonAsync($"/api/v1/sessions/{sessionId}/interactions", new
@@ -183,7 +188,12 @@ public sealed class AgentPackEndpointTests
         Assert.True(explicitMode.IsSuccessStatusCode || explicitMode.StatusCode == HttpStatusCode.Conflict,
             $"interaction admission should not fail on validation: {explicitMode.StatusCode}");
         var afterExplicit = await GetSessionAsync(client, sessionId);
-        Assert.Equal(modeVersions["default-mode"], afterExplicit.GetProperty("mode_version_id").GetGuid());
+        Assert.Equal(initial.GetProperty("mode_version_id").GetGuid(), afterExplicit.GetProperty("mode_version_id").GetGuid());
+        if (explicitMode.IsSuccessStatusCode)
+        {
+            var receipt = await explicitMode.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(modeVersions["default-mode"], receipt.GetProperty("mode_version_id").GetGuid());
+        }
     }
 
     /// <summary>
@@ -988,7 +998,7 @@ public sealed class AgentPackEndpointTests
         }
     }
 
-    private sealed class AgentPackFactory : WebApplicationFactory<Program>
+    private sealed class AgentPackFactory : IsolatedApiFactory
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "tinadec-agent-pack-tests", Guid.NewGuid().ToString("N"));
         private readonly string? _role;
@@ -1001,9 +1011,8 @@ public sealed class AgentPackEndpointTests
 
         public string WorkspacePath => Path.Combine(_root, "workspace");
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting(WebHostDefaults.EnvironmentKey, "Testing");
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["TinadecPersistence:Sqlite:DatabasePath"] = Path.Combine(_root, "tinadec.db"),

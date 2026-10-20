@@ -152,6 +152,9 @@ public sealed class CliDiscoveryTests : IAsyncLifetime
         var note = claude.GetProperty("probe_note").GetString();
         Assert.NotNull(note);
         Assert.Contains("3", note);
+        // The same fact for a client that words it itself.
+        Assert.Equal("exit_code", claude.GetProperty("probe_note_code").GetString());
+        Assert.Equal("3", claude.GetProperty("probe_note_data").GetProperty("exit_code").GetString());
     }
 
     /// <summary>Writes a stub the --version probe actually passes: a .cmd shim on Windows, an
@@ -227,11 +230,11 @@ public sealed class CliDiscoveryTests : IAsyncLifetime
 
     private static StringContent JsonContent(object value) => new(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json");
 
-    private sealed class Factory : WebApplicationFactory<Program>
+    private sealed class Factory : IsolatedApiFactory
     {
         private readonly string _root;
         public Factory(string root) => _root = root;
-        protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder) => builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["TinadecPersistence:Sqlite:DatabasePath"] = Path.Combine(_root, "tinadec.db"),
             ["TinadecPersistence:DataRoot"] = Path.Combine(_root, "data"),

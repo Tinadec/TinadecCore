@@ -3,6 +3,7 @@ using Microsoft.Extensions.AI;
 using TinadecCore.Abstractions;
 using TinadecCore.Abstractions.Ports;
 using TinadecCore.DmaEA;
+using TinadecCore.DmaEA.Orchestration;
 
 namespace TinadecCore.AgentFramework.Tests;
 
@@ -69,23 +70,6 @@ public sealed class DmaeaOrchestrationTests
 
         Assert.Empty(tasks);
         Assert.True(planner.LastPlanWasParsed);
-    }
-
-    [Fact]
-    public async Task PlanningAgent_InstructionsExplainTaskArrayIsTheDispatchMechanism()
-    {
-        // 缺口①修复 B（提示词汇表断层）：对话身份「派发」的唯一机制是输出 JSON 任务数组；
-        // 治理层零工具，用户文本一旦要求「通过 dispatch 工具派发」，没有这句话模型就会
-        // 找工具找不到而以散文拒绝（run d035fa40）。
-        var client = new StubChatClient("[]");
-        var planner = new PlanningAgent(new FakeFactory(new FakeChatResolver(true), client));
-
-        _ = await planner.PlanAsync(Context("目标"), [Planner()], CancellationToken.None);
-
-        Assert.NotNull(client.LastInstructions);
-        Assert.Contains("唯一机制", client.LastInstructions, StringComparison.Ordinal);
-        Assert.Contains("不需要任何 dispatch 工具", client.LastInstructions, StringComparison.Ordinal);
-        Assert.Contains("不要用散文拒绝或解释", client.LastInstructions, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -234,25 +218,6 @@ public sealed class DmaeaOrchestrationTests
     }
 
     [Fact]
-    public async Task PlanningAgent_InstructionsPinArrayFieldTypesAndEmptyPlanContract()
-    {
-        // The 2026-09-17 cluster also exposed two prompt gaps: no type constraint on
-        // the four array fields, and no "greeting → []" contract.
-        var client = new StubChatClient("[]");
-        var planner = new PlanningAgent(new FakeFactory(new FakeChatResolver(true), client));
-
-        _ = await planner.PlanAsync(Context("目标"), [Planner()], CancellationToken.None);
-
-        Assert.NotNull(client.LastInstructions);
-        Assert.Contains("四个字段必须是字符串数组", client.LastInstructions, StringComparison.Ordinal);
-        Assert.Contains("直接输出 []", client.LastInstructions, StringComparison.Ordinal);
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // Execution layer
-    // ──────────────────────────────────────────────────────────
-
-    [Fact]
     public async Task ExecutionAgent_ReturnsCompletedResultWithSummary()
     {
         var resolver = new FakeChatResolver(true);
@@ -336,6 +301,48 @@ public sealed class DmaeaOrchestrationTests
     }
 
     [Fact]
+    public void WorkerOutcomeProtocol_ReplacesPureDsmlToolTextWithABlockedSummary()
+    {
+        const string output = """
+            <｜DSML｜ calls>
+            <｜DSML｜ invoke name="update_correction_trace">
+            <｜DSML｜ parameter name="phase">CONVERGE</｜DSML｜ parameter>
+            </｜DSML｜ invoke>
+            </｜DSML｜ calls>
+            """;
+
+        var parsed = WorkerOutcomeProtocol.Parse(output, requireExplicit: true);
+
+        Assert.Equal("blocked", parsed.Status);
+        Assert.Equal(
+            "The worker emitted a tool call as text; tool calls are only accepted as structured function calls.",
+            parsed.Summary);
+        Assert.DoesNotContain("DSML", parsed.Summary, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("update_correction_trace", parsed.Summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WorkerOutcomeProtocol_KeepsProseAroundDsmlToolText()
+    {
+        const string output = """
+            已定位求和函数，但预算在复验前耗尽。
+            <｜DSML｜ calls>
+            <｜DSML｜ invoke name="update_correction_trace">
+            <｜DSML｜ parameter name="phase">CONVERGE</｜DSML｜ parameter>
+            </｜DSML｜ invoke>
+            </｜DSML｜ calls>
+            TASK_OUTCOME: blocked
+            """;
+
+        var parsed = WorkerOutcomeProtocol.Parse(output, requireExplicit: true);
+
+        Assert.Equal("blocked", parsed.Status);
+        Assert.Equal("已定位求和函数，但预算在复验前耗尽。", parsed.Summary);
+        Assert.True(parsed.Explicit);
+        Assert.DoesNotContain("DSML", parsed.Summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void TaskOutcomeFacts_OverrideASyntheticPassAndEventuallyEscalate()
     {
         var task = new DurableTaskNode
@@ -358,6 +365,43 @@ public sealed class DmaeaOrchestrationTests
         Assert.Equal(SupervisionDecision.Escalate, escalate.Decision);
         Assert.Empty(escalate.ReviseTaskIndexes);
         Assert.Contains(escalate.Reasons, reason => reason.Contains("require user review", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SupervisionReviewBrief_CountsTaskOutcomesAndUnmetCriteria()
+    {
+        var completed = new DurableTaskNode
+        {
+            TaskKey = "done",
+            Status = "completed",
+            SuccessCriteria = ["has-evidence", "missing-evidence"],
+            CriteriaVerdicts =
+            [
+                new CriterionVerdict("has-evidence", true, "worker evidence", "worker:search#1"),
+                new CriterionVerdict("missing-evidence", false, null, "worker:search#1")
+            ]
+        };
+        var blocked = new DurableTaskNode { TaskKey = "blocked", Status = "blocked" };
+        var failed = new DurableTaskNode { TaskKey = "failed", Status = "failed" };
+        var pending = new DurableTaskNode { TaskKey = "pending", Status = "pending" };
+
+        var brief = FullDuplexRunEngine.BuildSupervisionReviewBrief(
+            [completed, blocked, failed, pending],
+            revisionRound: 2,
+            maxRevisionRounds: 2,
+            supervisorRequired: true,
+            supervisorAvailable: false);
+
+        Assert.Equal(4, brief.TotalTasks);
+        Assert.Equal(1, brief.CompletedTasks);
+        Assert.Equal(1, brief.BlockedTasks);
+        Assert.Equal(1, brief.FailedTasks);
+        Assert.Equal(1, brief.PendingTasks);
+        Assert.Equal(1, brief.UnmetCriteria);
+        Assert.Equal(2, brief.RevisionRound);
+        Assert.Equal(2, brief.MaxRevisionRounds);
+        Assert.True(brief.SupervisorRequired);
+        Assert.False(brief.SupervisorAvailable);
     }
 
     /// <summary>
@@ -564,6 +608,7 @@ public sealed class DmaeaOrchestrationTests
             client_message_id = "queued-1",
             permission_mode = "full-access",
             mode_version_id = modeVersionId,
+            space_options = new { plan_first = true, spec_enabled = true, multi_agent = true, workflow_mode_version_id = modeVersionId, bulletin_board = true, worktree = false },
             meeting_model_override = new
             {
                 provider_instance_id = providerInstanceId,
@@ -578,6 +623,7 @@ public sealed class DmaeaOrchestrationTests
         Assert.Equal(modeVersionId, payload.ModeVersionId);
         Assert.Equal(providerInstanceId, payload.MeetingModelOverride?.ProviderInstanceId);
         Assert.Equal("qwen-test", payload.MeetingModelOverride?.Model);
+        Assert.Equal(new SpaceRunOptions(true, true, true, modeVersionId, true, false), payload.SpaceOptions);
     }
 
     // ──────────────────────────────────────────────────────────

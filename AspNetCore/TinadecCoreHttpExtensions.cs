@@ -40,11 +40,17 @@ public static class TinadecCoreHttpExtensions
                     Instance = context.HttpContext.Request.Path
                 };
                 problem.Extensions["code"] = "invalid_request";
+                AddClassification(problem, "invalid_request", StatusCodes.Status400BadRequest);
                 problem.Extensions["trace_id"] = context.HttpContext.TraceIdentifier;
                 return new BadRequestObjectResult(problem) { ContentTypes = { "application/problem+json" } };
             };
         });
 
+        // Register before the framework writer, including in a host that already
+        // registered AddProblemDetails: its default writer replaces an explicit trace.
+        if (!services.Any(descriptor => descriptor.ServiceType == typeof(IProblemDetailsWriter) &&
+                descriptor.ImplementationType == typeof(TracePreservingProblemDetailsWriter)))
+            services.Insert(0, ServiceDescriptor.Singleton<IProblemDetailsWriter, TracePreservingProblemDetailsWriter>());
         services.AddProblemDetails(options =>
         {
             options.CustomizeProblemDetails = context =>
@@ -86,7 +92,8 @@ public static class TinadecCoreHttpExtensions
                         _ => "The request was rejected.",
                     };
                 }
-                problem.Extensions["trace_id"] = context.HttpContext.TraceIdentifier;
+                AddClassification(problem, problem.Extensions["code"]?.ToString(), problem.Status ?? StatusCodes.Status500InternalServerError);
+                problem.Extensions.TryAdd("trace_id", context.HttpContext.TraceIdentifier);
             };
         });
 
@@ -111,6 +118,9 @@ public static class TinadecCoreHttpExtensions
                 // invalid_request, context_conflict, model_not_configured, run_not_found, forbidden, conflict
                 var (status, code, detail) = exception switch
                 {
+                    TinadecCore.Abstractions.Ports.ConfigurationDocumentException configuration =>
+                        (configuration.Code == "workspace_authorization_required" ? 403 : configuration.Code.Contains("conflict", StringComparison.Ordinal) ? 412 : 400, configuration.Code, configuration.Message),
+                    TinadecCore.Abstractions.Ports.ToolSettingsException toolSettings => (toolSettings.StatusCode, toolSettings.Code, toolSettings.Message),
                     TinadecCore.Abstractions.Ports.TinaChatException chat => (chat.StatusCode, chat.Code, chat.Message),
                     TinadecCore.AgentConfiguration.AgentPackDomainException ape => (ape.StatusCode, ape.Code, ape.Message),
                     TinadecCore.DmaEA.RunAdmissionException rae when rae.Code == "CONTEXT_REVISION_CONFLICT" => (StatusCodes.Status409Conflict, "context_conflict", rae.Message),
@@ -141,7 +151,10 @@ public static class TinadecCoreHttpExtensions
                     context.RequestServices.GetService<ServerFailureJournal>()?
                         .Record(context, exception, status, code);
                 problem.Extensions["code"] = code;
+                AddClassification(problem, code, status);
                 problem.Extensions["trace_id"] = context.TraceIdentifier;
+                if (exception is TinadecCore.Abstractions.Ports.ConfigurationDocumentException configurationError)
+                    problem.Extensions["diagnostics"] = configurationError.Diagnostics;
                 context.Response.StatusCode = status;
                 await context.Response.WriteAsJsonAsync(
                     problem,
@@ -150,5 +163,18 @@ public static class TinadecCoreHttpExtensions
             });
         });
         return app;
+    }
+
+    /// <summary>
+    /// Stamps the two contract fields every client branches on: the category (who can fix it)
+    /// and the stable recovery actions. One place, so the exception handler, the
+    /// problem-details customization and individual endpoints cannot drift apart.
+    /// </summary>
+    internal static void AddClassification(ProblemDetails problem, string? code, int status)
+    {
+        var classification = ErrorClassification.Classify(code, status);
+        problem.Extensions.TryAdd("category", classification.Category);
+        problem.Extensions.TryAdd("retryable", classification.Retryable);
+        problem.Extensions.TryAdd("actions", classification.Actions);
     }
 }

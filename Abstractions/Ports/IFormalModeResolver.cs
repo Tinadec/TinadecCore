@@ -1,10 +1,15 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TinadecCore.Contracts.Dtos;
 
 namespace TinadecCore.Abstractions.Ports;
 
 public interface IFormalModeResolver
 {
+    /// <summary>A published, directly executable baseline for a spatial composition.</summary>
+    Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, CancellationToken cancellationToken = default) =>
+        Task.FromResult<FormalModeRoster?>(null);
+
     /// <summary>
     /// Returns the union of effective tools (agent ∩ mode) for the session's mode_version, or null if no formal mode.
     /// Contains "*" if wildcard, empty set if no effective tools (publish warned EMPTY_EFFECTIVE_TOOLS).
@@ -71,6 +76,12 @@ public sealed record FormalModeRoster(
     /// AgentVersion and hash-pinned at resolution time. Unknown slugs fail closed.
     /// </summary>
     public IReadOnlyList<DeclaredSpawnableTemplate> SpawnableTemplates { get; init; } = [];
+
+    /// <summary>
+    /// Host-owned workflow selected by the published mode. Null means ordinary
+    /// mode behavior; old mode versions remain byte-compatible.
+    /// </summary>
+    public CorrectionRuntimePolicyDto? RuntimePolicy { get; init; }
 }
 
 /// <summary>One declared communication edge of a mode graph (dispatch direction).</summary>

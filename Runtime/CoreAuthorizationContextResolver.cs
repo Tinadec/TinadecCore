@@ -18,17 +18,20 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
     private readonly ILifecycleManager _lifecycle;
     private readonly IDbContextFactory<AgentControlDbContext> _instances;
     private readonly IDbContextFactory<AgentConfigurationDbContext> _configuration;
+    private readonly GlobalAgentConfiguration _globalConfiguration;
     private readonly IContentStore _content;
 
     public CoreAuthorizationContextResolver(
         ILifecycleManager lifecycle,
         IDbContextFactory<AgentControlDbContext> instances,
         IDbContextFactory<AgentConfigurationDbContext> configuration,
+        GlobalAgentConfiguration globalConfiguration,
         IContentStore content)
     {
         _lifecycle = lifecycle;
         _instances = instances;
         _configuration = configuration;
+        _globalConfiguration = globalConfiguration;
         _content = content;
     }
 
@@ -90,8 +93,9 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
         // A resource denial quotes the frozen root so the message stays actionable;
         // a body without the workspace section (projectless) simply omits it.
         var workspaceRoot = ReadFrozenWorkspaceRoot(frozen.Content);
+        var toolContext = ToolInvocationScopeResolver.ReadFrozenToolContext(frozen.Content, instance.AgentDefinitionId);
         var (resourceRules, resourceDenyReason, resourceUpgradeReason) = await ResourceRulesAsync(
-            instance, claim, request.ResourceClaim, workspaceRoot, cancellationToken).ConfigureAwait(false);
+            instance, claim, request.ResourceClaim, workspaceRoot, toolContext, cancellationToken).ConfigureAwait(false);
 
         var rules = new List<AuthorizationBoundary>
         {
@@ -119,15 +123,19 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
 
         if (instance.AgentVersionId is { } versionId && versionId != Guid.Empty)
         {
-            await using var cfg = await _configuration.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-            var version = await cfg.AgentVersions.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.Id == versionId && x.AgentDefinitionId == instance.AgentDefinitionId && x.Status == "published"
-                && x.TenantId == request.TenantId && x.WorkspaceId == request.WorkspaceId, cancellationToken).ConfigureAwait(false);
+            var version = await FindAgentVersionAsync(instance.AgentDefinitionId, versionId,
+                request.TenantId, request.WorkspaceId, cancellationToken).ConfigureAwait(false);
             if (version is not null)
             {
                 if (!string.Equals(instance.AgentVersionHash, version.ContentHash, StringComparison.OrdinalIgnoreCase))
                     return [DenyBoundary("agent_version_changed", claim)];
-                var versionRules = AgentVersionRules(version.SnapshotJson, claim);
+                // spec_propose is a Core-owned document review explicitly enabled by
+                // this run's user. It grants no provider action. Only the frozen
+                // conversation identity receives it; published external tool scopes
+                // retain their existing, non-widenable version boundary.
+                var versionRules = IsSpatialSpecReview(frozen.Content, instance, claim)
+                    ? new[] { new CapabilityRule("allow", "tool.invoke", claim.Action, claim.Resource) }
+                    : AgentVersionRules(version.SnapshotJson, claim);
                 if (versionRules is not null)
                 {
                     // The published immutable version is the authority: a narrow declared
@@ -161,6 +169,28 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
         }
 
         return rules;
+    }
+
+    private async Task<AgentVersionRecord?> FindAgentVersionAsync(
+        Guid definitionId,
+        Guid versionId,
+        Guid tenantId,
+        Guid workspaceId,
+        CancellationToken cancellationToken)
+    {
+        if (!ReferenceEquals(_configuration, _globalConfiguration.Factory))
+        {
+            await using var global = await _globalConfiguration.Factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            var found = await global.AgentVersions.AsNoTracking().FirstOrDefaultAsync(x =>
+                x.Id == versionId && x.AgentDefinitionId == definitionId && x.Status == "published"
+                && x.TenantId == tenantId && x.WorkspaceId == workspaceId, cancellationToken).ConfigureAwait(false);
+            if (found is not null) return found;
+        }
+
+        await using var cfg = await _configuration.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await cfg.AgentVersions.AsNoTracking().FirstOrDefaultAsync(x =>
+            x.Id == versionId && x.AgentDefinitionId == definitionId && x.Status == "published"
+            && x.TenantId == tenantId && x.WorkspaceId == workspaceId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<Guid?> ResolveAgentVersionIdAsync(Guid tenantId, Guid workspaceId, Guid agentInstanceId, CancellationToken cancellationToken = default)
@@ -210,10 +240,22 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
         CapabilityClaim claim,
         CapabilityClaim? resourceClaim,
         string? workspaceRoot,
+        TinadecCore.Contracts.Dtos.ToolExecutionContextDto? toolContext,
         CancellationToken cancellationToken)
     {
         if (IsCoreReservedClaim(claim.Resource))
             return ([new CapabilityRule("allow", "tool.invoke", claim.Action, claim.Resource)], null, null);
+
+        if (resourceClaim?.Resource.StartsWith("skill://", StringComparison.Ordinal) == true)
+        {
+            var id = claim.Resource.StartsWith("tool://", StringComparison.Ordinal) ? claim.Resource[7..] : "";
+            if (claim.Action == "read" && id is "read_file" or "ls" or "stat" && toolContext is not null
+                && ToolResourcePathRegistry.IsAuthorizedSkillClaim(resourceClaim, toolContext.ReadRoots))
+                return ([new CapabilityRule("allow", "tool.invoke", claim.Action, claim.Resource)], null, null);
+            return ([new CapabilityRule("deny", "tool.invoke", claim.Action, claim.Resource)], "The target is outside this Agent's frozen skill package read scope.", null);
+        }
+        if (resourceClaim?.Resource.StartsWith("denied-path://", StringComparison.Ordinal) == true)
+            return ([new CapabilityRule("deny", "tool.invoke", claim.Action, claim.Resource)], "The target is outside the frozen workspace and selected skill package roots.", null);
 
         var grants = await ReadInstanceResourceGrantsAsync(instance, cancellationToken).ConfigureAwait(false);
         var mutating = string.Equals(claim.Action, "mutate", StringComparison.OrdinalIgnoreCase);
@@ -294,7 +336,17 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
 
     private static bool IsCoreReservedClaim(string resource) =>
         resource.StartsWith("tool://", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(resource[7..], CoreVirtualToolPolicy.CreateWorkspaceToolId, StringComparison.OrdinalIgnoreCase);
+        && (CoreVirtualToolPolicy.IsCreateWorkspace(resource[7..]) || CoreVirtualToolPolicy.IsSpecPropose(resource[7..]));
+
+    private static bool IsSpatialSpecReview(string content, AgentInstanceRecord instance, CapabilityClaim claim)
+    {
+        if (claim.Resource != "tool://" + CoreVirtualToolPolicy.SpecProposeToolId) return false;
+        var frozen = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(content, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return frozen?.SpaceOptions is { SpecEnabled: true } && frozen.Graph is { } graph
+            && frozen.OperationAgents.Any(agent => agent.Id == graph.ConversationTemplateSlug
+                && agent.AgentVersionId == instance.AgentVersionId
+                && agent.AllowedTools.Contains(CoreVirtualToolPolicy.SpecProposeToolId, StringComparer.OrdinalIgnoreCase));
+    }
 
     private static IReadOnlyList<CapabilityRule> ManifestRules(string content, CapabilityClaim claim)
     {

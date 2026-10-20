@@ -14,6 +14,7 @@ internal sealed class AgentModelResolver : IAgentModelResolver
 {
     private static readonly JsonSerializerOptions FrozenJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly IDbContextFactory<AgentConfigurationDbContext> _agents;
+    private readonly GlobalAgentConfiguration _globalConfiguration;
     private readonly IDbContextFactory<ModelControlDbContext> _models;
     private readonly IDbContextFactory<LifecycleDbContext> _lifecycle;
     private readonly IDbContextFactory<AgentControlDbContext> _instances;
@@ -25,6 +26,7 @@ internal sealed class AgentModelResolver : IAgentModelResolver
 
     public AgentModelResolver(
         IDbContextFactory<AgentConfigurationDbContext> agents,
+        GlobalAgentConfiguration globalConfiguration,
         IDbContextFactory<ModelControlDbContext> models,
         IDbContextFactory<LifecycleDbContext> lifecycle,
         IDbContextFactory<AgentControlDbContext> instances,
@@ -35,6 +37,7 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         ISessionLocator sessions)
     {
         _agents = agents;
+        _globalConfiguration = globalConfiguration;
         _models = models;
         _lifecycle = lifecycle;
         _instances = instances;
@@ -45,7 +48,101 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         _sessions = sessions;
     }
 
-    public async Task<ModelResolutionPreviewDto> PreviewAsync(ModelResolutionPreviewRequestDto request, CancellationToken cancellationToken = default)
+    public Task<ModelResolutionPreviewDto> PreviewAsync(ModelResolutionPreviewRequestDto request, CancellationToken cancellationToken = default) =>
+        PreviewCoreAsync(request, null, cancellationToken);
+
+    public async Task<IReadOnlyList<ModelResolutionPreviewDto>> PreviewBatchAsync(IReadOnlyList<ModelResolutionPreviewRequestDto> requests,
+        CancellationToken cancellationToken = default)
+    {
+        if (requests.Count == 0) return [];
+        var scope = _tenant.Current;
+        var agentIds = requests.Where(x => x.AgentDefinitionId.HasValue).Select(x => x.AgentDefinitionId!.Value).Distinct().ToArray();
+        var agentVersions = requests.Where(x => x.AgentVersionId.HasValue).Select(x => x.AgentVersionId!.Value).Distinct().ToArray();
+        var modeVersions = requests.Where(x => x.ModeVersionId.HasValue).Select(x => x.ModeVersionId!.Value).Distinct().ToArray();
+        var batch = await LoadBatchAsync(_agents, scope, agentIds, agentVersions, modeVersions, cancellationToken).ConfigureAwait(false);
+        if (!ReferenceEquals(_agents, _globalConfiguration.Factory))
+        {
+            var global = await LoadBatchAsync(_globalConfiguration.Factory, scope, agentIds, agentVersions, modeVersions, cancellationToken).ConfigureAwait(false);
+            batch = new PreviewBatch(
+                Merge(batch.Bindings, global.Bindings),
+                Merge(batch.AgentVersions, global.AgentVersions),
+                Merge(batch.ModeVersions, global.ModeVersions),
+                Merge(batch.Definitions, global.Definitions));
+        }
+        var previews = new List<ModelResolutionPreviewDto>(requests.Count);
+        foreach (var request in requests)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { previews.Add(await PreviewCoreAsync(request, batch, cancellationToken).ConfigureAwait(false)); }
+            catch (Exception error) when (error is ArgumentException or InvalidDataException or KeyNotFoundException)
+            { previews.Add(ModelPreviewFailure.Unavailable(error.Message)); }
+        }
+        return previews;
+    }
+
+    // This cache lives only for one read. It never survives a scope switch,
+    // another HTTP request, a configuration edit or a run admission.
+    private sealed record PreviewBatch(
+        IReadOnlyDictionary<Guid, AgentRuntimeBindingRecord> Bindings,
+        IReadOnlyDictionary<Guid, AgentVersionRecord> AgentVersions,
+        IReadOnlyDictionary<Guid, ModeVersionRecord> ModeVersions,
+        IReadOnlyDictionary<Guid, AgentDefinitionRecord> Definitions)
+    {
+        public Dictionary<string, Task<FrozenModelPlan>> Plans { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Task<IReadOnlyList<ChatResolution>>> Resolutions { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static async Task<PreviewBatch> LoadBatchAsync(
+        IDbContextFactory<AgentConfigurationDbContext> factory,
+        TenantContext scope,
+        Guid[] agentIds,
+        Guid[] agentVersions,
+        Guid[] modeVersions,
+        CancellationToken cancellationToken)
+    {
+        await using var db = await factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return new PreviewBatch(
+            await db.AgentRuntimeBindings.AsNoTracking().Where(x => x.TenantId == scope.TenantId
+                && x.WorkspaceId == scope.WorkspaceId && agentIds.Contains(x.AgentDefinitionId))
+                .ToDictionaryAsync(x => x.AgentDefinitionId, cancellationToken).ConfigureAwait(false),
+            await db.AgentVersions.AsNoTracking().Where(x => x.TenantId == scope.TenantId
+                && x.WorkspaceId == scope.WorkspaceId && agentVersions.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, cancellationToken).ConfigureAwait(false),
+            await db.ModeVersions.AsNoTracking().Where(x => x.TenantId == scope.TenantId
+                && x.WorkspaceId == scope.WorkspaceId && modeVersions.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, cancellationToken).ConfigureAwait(false),
+            await db.AgentDefinitions.AsNoTracking().Where(x => x.TenantId == scope.TenantId
+                && x.WorkspaceId == scope.WorkspaceId && agentIds.Contains(x.Id))
+                .ToDictionaryAsync(x => x.Id, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static IReadOnlyDictionary<TKey, TValue> Merge<TKey, TValue>(
+        IReadOnlyDictionary<TKey, TValue> local,
+        IReadOnlyDictionary<TKey, TValue> global)
+        where TKey : notnull
+    {
+        var merged = new Dictionary<TKey, TValue>(local);
+        foreach (var pair in global) merged[pair.Key] = pair.Value;
+        return merged;
+    }
+
+    private async Task<T?> FindFirstAsync<T>(
+        Func<AgentConfigurationDbContext, IQueryable<T>> query,
+        CancellationToken cancellationToken) where T : class
+    {
+        if (!ReferenceEquals(_agents, _globalConfiguration.Factory))
+        {
+            await using var global = await _globalConfiguration.Factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            var found = await query(global).AsNoTracking().FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (found is not null) return found;
+        }
+
+        await using var local = await _agents.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        return await query(local).AsNoTracking().FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<ModelResolutionPreviewDto> PreviewCoreAsync(ModelResolutionPreviewRequestDto request, PreviewBatch? batch,
+        CancellationToken cancellationToken)
     {
         var scope = _tenant.Current;
         var chain = new List<ModelResolutionStepDto>();
@@ -79,33 +176,45 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         // meeting-root 预览只传 MeetingModelOverride，不受影响。
         if (request.AgentDefinitionId is { } bindingAgentId)
         {
-            await using var db = await _agents.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-            var binding = await db.AgentRuntimeBindings.AsNoTracking().SingleOrDefaultAsync(x => x.AgentDefinitionId == bindingAgentId
-                && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
+            AgentRuntimeBindingRecord? binding;
+            if (batch is not null) binding = batch.Bindings.GetValueOrDefault(bindingAgentId);
+            else
+                binding = await FindFirstAsync(db => db.AgentRuntimeBindings
+                    .Where(x => x.AgentDefinitionId == bindingAgentId
+                        && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
             Consider("user_binding", BindingToStrategy(binding));
         }
 
         if (request.ModeVersionId is { } modeVersionId && !string.IsNullOrWhiteSpace(request.NodeKey))
         {
-            await using var db = await _agents.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-            var version = await db.ModeVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == modeVersionId
-                && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
+            ModeVersionRecord? version;
+            if (batch is not null) version = batch.ModeVersions.GetValueOrDefault(modeVersionId);
+            else
+                version = await FindFirstAsync(db => db.ModeVersions
+                    .Where(x => x.Id == modeVersionId
+                        && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
             var strategy = version is null ? null : ReadModeNodeStrategy(version.SnapshotJson, request.NodeKey!);
             Consider("mode_node_override", strategy);
         }
 
         if (request.AgentVersionId is { } agentVersionId)
         {
-            await using var db = await _agents.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-            var version = await db.AgentVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == agentVersionId
-                && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
+            AgentVersionRecord? version;
+            if (batch is not null) version = batch.AgentVersions.GetValueOrDefault(agentVersionId);
+            else
+                version = await FindFirstAsync(db => db.AgentVersions
+                    .Where(x => x.Id == agentVersionId
+                        && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
             Consider("agent_version", version is null ? null : ReadAgentStrategy(version.SnapshotJson));
         }
         else if (request.AgentDefinitionId is { } agentDefinitionId)
         {
-            await using var db = await _agents.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-            var definition = await db.AgentDefinitions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == agentDefinitionId
-                && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
+            AgentDefinitionRecord? definition;
+            if (batch is not null) definition = batch.Definitions.GetValueOrDefault(agentDefinitionId);
+            else
+                definition = await FindFirstAsync(db => db.AgentDefinitions
+                    .Where(x => x.Id == agentDefinitionId
+                        && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
             Consider("agent_default", definition is null ? null : ModelStrategyJson.Parse(definition.ModelStrategyJson));
         }
 
@@ -113,8 +222,18 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         if (chain.Count == 0) chain.Add(new ModelResolutionStepDto { Source = "implicit_inherit", Strategy = selected, Selected = true });
         source = source.Length == 0 ? "implicit_inherit" : source;
 
-        var plan = await FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, cancellationToken).ConfigureAwait(false);
-        var resolutions = await ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, cancellationToken).ConfigureAwait(false);
+        var planKey = JsonSerializer.Serialize(new { selected, source, parent = request.ParentInstanceId is not null });
+        Task<FrozenModelPlan> planRead;
+        if (batch is null) planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, cancellationToken);
+        else if (!batch.Plans.TryGetValue(planKey, out planRead!))
+            batch.Plans[planKey] = planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, cancellationToken);
+        var plan = await planRead.ConfigureAwait(false);
+        var resolutionKey = JsonSerializer.Serialize(new { plan, request.ParentInstanceId });
+        Task<IReadOnlyList<ChatResolution>> resolutionRead;
+        if (batch is null) resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, cancellationToken);
+        else if (!batch.Resolutions.TryGetValue(resolutionKey, out resolutionRead!))
+            batch.Resolutions[resolutionKey] = resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, cancellationToken);
+        var resolutions = await resolutionRead.ConfigureAwait(false);
         var candidates = resolutions.Select(ToPreview).ToArray();
         return new ModelResolutionPreviewDto
         {
@@ -146,16 +265,25 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         var source = request.StrategySource;
         if (request.IsConversationRoot)
         {
+            // A conversation's chosen model outlives the provider it names: the provider can be
+            // deleted or disabled in the model center later, or the session can run in a storage
+            // scope that never had it (each workspace scope keeps its own models.toml). Such an
+            // override cannot be honoured, so the run uses the default strategy instead of failing
+            // with "provider not found". An explicit choice on the request is checked at admission.
             var meetingOverride = request.MeetingModelOverride;
             if (meetingOverride is not null)
             {
-                strategy = new ModelStrategyDto { Kind = ModelStrategyKinds.Fixed, ProviderInstanceId = meetingOverride.ProviderInstanceId, Model = meetingOverride.Model };
-                source = "turn_override";
+                if (await ProviderUsableAsync(meetingOverride.ProviderInstanceId, cancellationToken).ConfigureAwait(false))
+                {
+                    strategy = new ModelStrategyDto { Kind = ModelStrategyKinds.Fixed, ProviderInstanceId = meetingOverride.ProviderInstanceId, Model = meetingOverride.Model };
+                    source = "turn_override";
+                }
             }
-            else
+            else if (request.UseSessionModelOverride)
             {
                 var session = await _sessions.FindAsync(request.SessionId, cancellationToken).ConfigureAwait(false);
-                if (session?.MeetingModelOverride is { } sessionOverride)
+                if (session?.MeetingModelOverride is { } sessionOverride
+                    && await ProviderUsableAsync(sessionOverride.ProviderInstanceId, cancellationToken).ConfigureAwait(false))
                 {
                     strategy = new ModelStrategyDto { Kind = ModelStrategyKinds.Fixed, ProviderInstanceId = sessionOverride.ProviderInstanceId, Model = sessionOverride.Model };
                     source = "session_override";
@@ -163,6 +291,15 @@ internal sealed class AgentModelResolver : IAgentModelResolver
             }
         }
         return await FreezeStrategyAsync(strategy, source, !request.IsConversationRoot && strategy.Kind == ModelStrategyKinds.Inherit, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The provider exists in the current scope, is not deleted and is enabled.</summary>
+    private async Task<bool> ProviderUsableAsync(Guid providerId, CancellationToken ct)
+    {
+        var scope = _tenant.Current;
+        await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+        return await db.Providers.AsNoTracking().AnyAsync(x => x.Id == providerId && x.TenantId == scope.TenantId
+            && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId) && x.DeletedAt == null && x.Enabled, ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<ChatResolution>> ResolveInvocationCandidatesAsync(FrozenModelPlan plan, Guid? parentInstanceId, CancellationToken cancellationToken = default)

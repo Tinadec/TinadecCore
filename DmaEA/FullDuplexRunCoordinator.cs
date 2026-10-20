@@ -40,7 +40,9 @@ public sealed record FullDuplexInvocation(
     bool QueueBehindActiveRun = false,
     Guid? ParentRunId = null,
     Guid? ParentTaskId = null,
-    string RunKind = "root");
+    string RunKind = "root",
+    SpaceRunOptions? SpaceOptions = null,
+    bool SessionSettingsCaptured = false);
 
 public sealed record RunSubmission(
     Guid RunId,
@@ -89,6 +91,11 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
     private readonly IFullDuplexRunEngine _engine;
     private readonly IReadOnlyList<IRunInFlightToolCancellation> _runToolCancellations;
     private readonly ITinaChatRunInput? _chatInputs;
+    private readonly ISessionStorageAdmissionGuard? _storageGuard;
+    private readonly IScopeStorageLocations? _storageLocations;
+    // Live frames published by the engine after each durable append. Optional: without it the
+    // coordinator simply replays storage, which is what it always did and is always correct.
+    private readonly RunStreamProjection? _projection;
 
     public FullDuplexRunCoordinator(
         IConversationStore conversations,
@@ -97,7 +104,10 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         IToolManifestSnapshotResolver toolManifestResolver,
         IFullDuplexRunEngine engine,
         IEnumerable<IRunInFlightToolCancellation> runToolCancellations,
-        ITinaChatRunInput? chatInputs = null)
+        ITinaChatRunInput? chatInputs = null,
+        ISessionStorageAdmissionGuard? storageGuard = null,
+        IScopeStorageLocations? storageLocations = null,
+        RunStreamProjection? projection = null)
     {
         _conversations = conversations;
         _lifecycle = lifecycle;
@@ -106,10 +116,15 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         _engine = engine;
         _runToolCancellations = runToolCancellations.ToArray();
         _chatInputs = chatInputs;
+        _storageGuard = storageGuard;
+        _storageLocations = storageLocations;
+        _projection = projection;
     }
 
     public async Task<RunSubmission> SubmitAsync(FullDuplexInvocation invocation, CancellationToken cancellationToken = default)
     {
+        await using var storageLease = _storageGuard is null ? null : await _storageGuard.AcquireAsync(
+            invocation.SessionId, _storageLocations?.StorageId ?? "user", !invocation.TargetRunId.HasValue, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(invocation.Content))
         {
             throw new RunAdmissionException("INVALID_MESSAGE", "Message content is required.");
@@ -121,6 +136,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
             if (!string.Equals(invocation.Content, chatInput.Content, StringComparison.Ordinal)
                 || invocation.ClientMessageId != chatInput.ClientMessageId || invocation.TargetRunId.HasValue
                 || invocation.MeetingModelOverride is not null
+                || invocation.SpaceOptions is not null
                 || (invocation.ModeVersionId.HasValue && invocation.ModeVersionId != chatInput.ModeVersionId)
                 || (invocation.PermissionMode is not null && invocation.PermissionMode != "ask"))
                 throw new TinaChatException(403, "tina_chat_input_locked", "This isolated execution session accepts only its authorized intent handoff. Use the chat to propose a new intent revision.");
@@ -321,7 +337,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         // Spawnable worker templates (graph tiers) contribute their tool scope too — a
         // free-form director mode has an empty execution roster, so without this the
         // manifest would authorize nothing for its spawned workers.
-        var definitions = configuration.ExecutionAgents.ToArray();
+        var definitions = configuration.ExecutionAgents.Concat(configuration.OperationAgents).ToArray();
         var spawnable = configuration.Graph?.SpawnableTemplates ?? [];
         var allowedToolIds = definitions
             .SelectMany(agent => agent.AllowedTools)
@@ -340,7 +356,8 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
                     allowedToolIds,
                     allowAll,
                     SpawnableToolIds: spawnable.SelectMany(template => template.ToolCeiling).ToList(),
-                    ModeVersionId: configuration.ModeVersionId), cancellationToken).ConfigureAwait(false);
+                    ModeVersionId: configuration.ModeVersionId)
+                { SpaceOptions = configuration.SpaceOptions, CompositionToolIds = configuration.SpacePreparationToolIds ?? [] }, cancellationToken).ConfigureAwait(false);
             if (snapshot.ProtocolVersion != 2 || string.IsNullOrWhiteSpace(snapshot.ManifestHash))
             {
                 throw new ToolManifestSnapshotException(
@@ -579,72 +596,75 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         if (afterSequence < 0) throw new ArgumentOutOfRangeException(nameof(afterSequence));
 
         var cursor = afterSequence;
-        DateTimeOffset? terminalObservedAt = null;
-        var terminalRepairAttempts = 0;
         var lastEmitAt = DateTimeOffset.UtcNow;
+        // True while the reader is fed from the live projection. It starts live when the run has
+        // a buffer covering the cursor, and the durable replay below is the only way back: replay
+        // is always correct, only slower, so any doubt resolves to replay.
+        var live = false;
+
         while (!cancellationToken.IsCancellationRequested)
         {
-            var chunks = await _lifecycle.ReplayRunStreamAsync(runId.ToString(), turnId, cursor, cancellationToken).ConfigureAwait(false);
-            foreach (var chunk in chunks)
+            // Ask to be fed live. Tracking is idempotent and registers this run even before the
+            // engine has published anything, so a follower that attaches at admission is already
+            // subscribed when the first token is produced instead of discovering it one poll
+            // later. Covers then decides whether the buffer actually has the frame we need.
+            if (_projection is not null)
+            {
+                _projection.Track(runId);
+                live = _projection.Covers(runId, cursor);
+            }
+
+            // One batch from whichever source can answer, so both paths share the emit rules.
+            var batch = live ? _projection!.Since(runId, cursor) : await ReplayAsync();
+
+            // Replay caught up and the run is now producing live frames: switch sources at once
+            // rather than spending another poll interval on storage before noticing.
+            if (!live && _projection?.HasFramesPast(runId, cursor) == true)
+            {
+                live = true;
+                batch = _projection.Since(runId, cursor);
+            }
+
+            var emitted = false;
+            foreach (var chunk in batch)
             {
                 // The durable tail is written before CompleteRunAsync so a crashed owner can
-                // finish its claim. Do not publish success while the run still says reviewing.
-                // Keep the cursor before this frame; recovery or the owner will commit the status.
+                // finish its claim. Do not publish success while the run still says reviewing;
+                // keeping the cursor before this frame lets the committed status be seen first.
                 if (chunk.Kind == "done" && chunk.FinishReason == "completed"
                     && (await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false)).Status != RunStatus.Completed)
                     break;
-                cursor = Math.Max(cursor, chunk.Sequence);
+                cursor = Math.Max(cursor, chunk.Seq);
                 lastEmitAt = DateTimeOffset.UtcNow;
-                yield return ToStreamChunk(chunk);
+                emitted = true;
+                yield return chunk;
                 if (chunk.Kind is "done" or "error") yield break;
             }
 
             var state = await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false);
             if (IsTerminal(state.Status))
             {
-                // The stream write and terminal run update use independent durable
-                // transactions. Actively repair the idempotent terminal tail before
-                // giving up; a terminal status must never make the current SSE reader
-                // disappear without done/error.
-                terminalObservedAt ??= DateTimeOffset.UtcNow;
-                if (terminalRepairAttempts < 3)
+                // The run finished and nothing more will be appended. A terminal frame is written
+                // by the same path that ends the run, so a reader that saw done/error already
+                // returned; reaching here means the run ended without one — a failure before the
+                // answer, or a run finished elsewhere. Report the durable state instead of the old
+                // behaviour of forging a "done" after retrying a repair helper, which showed the
+                // client a success the stream never carried.
+                yield return state.Status switch
                 {
-                    terminalRepairAttempts++;
-                    try
-                    {
-                        await _engine.ReconcileTerminalRunAsync(runId, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-                    {
-                        // The hosted repair loop will retry the durable tail. Keep the
-                        // live reader open and, after a bounded grace period, emit an
-                        // authoritative in-memory terminal fallback instead of EOF.
-                    }
-                    continue;
-                }
-                if (DateTimeOffset.UtcNow - terminalObservedAt >= TimeSpan.FromSeconds(2))
-                {
-                    yield return state.Status switch
-                    {
-                        RunStatus.Cancelled => new RunStreamChunk(
-                            runId, turnId ?? Guid.Empty, null, cursor, "done",
-                            FinishReason: "cancelled", OccurredAt: DateTimeOffset.UtcNow),
-                        RunStatus.Failed => new RunStreamChunk(
-                            runId, turnId ?? Guid.Empty, null, cursor, "error",
-                            ErrorCategory: state.TerminalErrorCategory ?? RunErrorTaxonomy.Runtime,
-                            SafeErrorMessage: state.Summary ?? "The run failed before producing a final response.",
-                            OccurredAt: DateTimeOffset.UtcNow),
-                        _ => new RunStreamChunk(
-                            runId, turnId ?? Guid.Empty, null, cursor, "done",
-                            FinishReason: "completed", OccurredAt: DateTimeOffset.UtcNow)
-                    };
-                    yield break;
-                }
-            }
-            else
-            {
-                terminalObservedAt = null;
-                terminalRepairAttempts = 0;
+                    RunStatus.Cancelled => new RunStreamChunk(
+                        runId, turnId ?? Guid.Empty, null, cursor, "done",
+                        FinishReason: "cancelled", OccurredAt: DateTimeOffset.UtcNow),
+                    RunStatus.Failed => new RunStreamChunk(
+                        runId, turnId ?? Guid.Empty, null, cursor, "error",
+                        ErrorCategory: state.TerminalErrorCategory ?? RunErrorTaxonomy.Runtime,
+                        SafeErrorMessage: state.Summary ?? "The run failed before producing a final response.",
+                        OccurredAt: DateTimeOffset.UtcNow),
+                    _ => new RunStreamChunk(
+                        runId, turnId ?? Guid.Empty, null, cursor, "done",
+                        FinishReason: "completed", OccurredAt: DateTimeOffset.UtcNow)
+                };
+                yield break;
             }
 
             if (DateTimeOffset.UtcNow - lastEmitAt >= HeartbeatInterval)
@@ -656,8 +676,15 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
                     OccurredAt: DateTimeOffset.UtcNow);
             }
 
-            await Task.Delay(FollowPollInterval, cancellationToken).ConfigureAwait(false);
+            if (live)
+                await _projection!.WaitForFramesAsync(runId, cursor, cancellationToken).ConfigureAwait(false);
+            else
+                await Task.Delay(FollowPollInterval, cancellationToken).ConfigureAwait(false);
         }
+
+        async Task<IReadOnlyList<RunStreamChunk>> ReplayAsync() =>
+            (await _lifecycle.ReplayRunStreamAsync(runId.ToString(), turnId, cursor, cancellationToken).ConfigureAwait(false))
+                .Select(ToStreamChunk).ToArray();
     }
 
     public async Task<RunControlResult> ControlAsync(
@@ -822,6 +849,19 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
 
     private async Task VerifyRequestedModeAsync(FullDuplexInvocation invocation, RunState run, CancellationToken cancellationToken)
     {
+        if (invocation.SpaceOptions is { } spaceOptions)
+        {
+            // An idempotent retry compares the submitted choices with the actual
+            // admitted document, never with a newly published baseline or route.
+            var stored = await _lifecycle.GetFrozenRunConfigurationAsync(run.RunId, cancellationToken).ConfigureAwait(false)
+                ?? throw new RunAdmissionException("frozen_configuration_missing", "The admitted run has no frozen configuration.");
+            var frozen = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(stored.Content, FrozenRunConfigurationV1.JsonOptions)
+                ?? throw new RunAdmissionException("frozen_configuration_missing", "The admitted run configuration could not be read.");
+            if (frozen.SpaceOptions != spaceOptions
+                || !string.Equals(frozen.PermissionMode, AgentRuntimeConfigurationResolver.NormalizePermissionMode(invocation.PermissionMode), StringComparison.Ordinal))
+                throw new RunAdmissionException("IDEMPOTENCY_KEY_REUSE", "The client message id was already used with different spatial settings.");
+            return;
+        }
         if (string.IsNullOrWhiteSpace(invocation.PermissionMode)) return;
         var requested = await ResolveConfigurationAsync(invocation, cancellationToken).ConfigureAwait(false);
         if (!ModeMatches(requested, run))
@@ -833,18 +873,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
     private Task<FrozenRunConfigurationV1> ResolveConfigurationAsync(
         FullDuplexInvocation invocation,
         CancellationToken cancellationToken) =>
-        invocation.ModeVersionId is { } modeVersionId
-            ? _configurationResolver.ResolveForModeAsync(
-                invocation.SessionId,
-                modeVersionId,
-                invocation.PermissionMode,
-                invocation.MeetingModelOverride,
-                cancellationToken)
-            : _configurationResolver.ResolveAsync(
-                invocation.SessionId,
-                invocation.PermissionMode,
-                invocation.MeetingModelOverride,
-                cancellationToken);
+        _configurationResolver.ResolveSubmissionAsync(invocation, cancellationToken);
 
     private static bool ModeMatches(FrozenRunConfigurationV1 configuration, RunState run) =>
         string.Equals(configuration.PermissionMode, run.PermissionMode, StringComparison.OrdinalIgnoreCase)

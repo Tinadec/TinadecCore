@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using TinadecCore.Persistence;
 
 namespace TinadecCore.AgentConfiguration;
 
@@ -14,7 +15,7 @@ namespace TinadecCore.AgentConfiguration;
 /// the startup EnsureTables fallback remains for databases created by older
 /// Core builds (see DbContextSchemaBootstrapper).
 /// </summary>
-public sealed class AgentConfigurationDbContext : DbContext
+public sealed class AgentConfigurationDbContext : ConfigurationProjectionDbContext
 {
     public AgentConfigurationDbContext(DbContextOptions<AgentConfigurationDbContext> options) : base(options) { }
 
@@ -102,6 +103,7 @@ public sealed class AgentConfigurationDbContext : DbContext
             entity.Property(x => x.Slug).HasMaxLength(128).IsRequired();
             entity.Property(x => x.DisplayName).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Description).HasMaxLength(4096);
+            entity.Property(x => x.RuntimePolicyJson).HasMaxLength(4096);
             entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.Slug }).IsUnique().HasFilter("status = 'draft'");
@@ -458,6 +460,7 @@ public sealed class AgentModeRecord
     public string Slug { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string? Description { get; set; }
+    public string? RuntimePolicyJson { get; set; }
     public string Status { get; set; } = "draft";
     public long Revision { get; set; }
     public int Version { get; set; }
@@ -730,7 +733,8 @@ public sealed class AgentPackOperationRecord
 // ModeBinding (per-mode duty file ref, tool switches, narrowing-only envelope,
 // instance naming) → runtime instances live in DmaEA. Tool definitions are the
 // controlled import registry: names/references only — secret values never land
-// in these rows (ISecretStore / .tinadec/sandbox.json carry values).
+// in these rows (only the user ISecretStore carries values; sandbox grant history
+// contains approved path/environment names, never credential values).
 // ─────────────────────────────────────────────
 
 public sealed class AgentTemplateRecord

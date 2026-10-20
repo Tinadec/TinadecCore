@@ -220,6 +220,8 @@ public sealed class ControlPlaneService
                 // code turned that difference invisible: an unread stdout pipe or a loaded machine made
                 // an installed binary read as "not detected". The note says which is which.
                 probe_note = existing ? null : probe is { Runnable: false } failed ? failed.Note : null,
+                probe_note_code = existing || probe is not { Runnable: false } ? null : probe.NoteCode,
+                probe_note_data = existing || probe is not { Runnable: false } ? null : probe.NoteData,
                 channels = HarnessChannelFacts(spec).ToArray(),
                 caveats = spec.KnownCaveats.ToArray()
             });
@@ -385,7 +387,9 @@ public sealed class ControlPlaneService
         var process = new Process { StartInfo = BuildVersionProbeStart(path, probe) };
         try
         {
-            if (!process.Start()) return new(false, $"starting '{path}' {string.Join(' ', probe.Argv)} returned false.");
+            var command = string.Join(' ', probe.Argv);
+            if (!process.Start())
+                return new(false, $"starting '{path}' {command} returned false.", "start_failed", Facts(("command", $"{path} {command}")));
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
             using var deadline = new CancellationTokenSource();
@@ -403,15 +407,17 @@ public sealed class ControlPlaneService
             catch (OperationCanceledException)
             {
                 TryKillProbeTree(process);
-                return new(false, $"'{name}' did not answer '{string.Join(' ', probe.Argv)}' within {probe.TimeoutMs} ms, so this build does not know whether it is installed.");
+                return new(false, $"'{name}' did not answer '{command}' within {probe.TimeoutMs} ms, so this build does not know whether it is installed.",
+                    "probe_timeout", Facts(("name", name), ("command", command), ("timeout_ms", probe.TimeoutMs.ToString(System.Globalization.CultureInfo.InvariantCulture))));
             }
             return process.ExitCode == 0 || probe.TolerateNonZeroExit
                 ? new(true, null)
-                : new(false, $"'{name}' exited {process.ExitCode} for '{string.Join(' ', probe.Argv)}'.");
+                : new(false, $"'{name}' exited {process.ExitCode} for '{command}'.",
+                    "exit_code", Facts(("name", name), ("command", command), ("exit_code", process.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture))));
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException)
         {
-            return new(false, $"'{name}' could not be probed: {ex.Message}");
+            return new(false, $"'{name}' could not be probed: {ex.Message}", "probe_failed", Facts(("name", name), ("error", ex.Message)));
         }
         finally
         {
@@ -455,7 +461,11 @@ public sealed class ControlPlaneService
         return psi;
     }
 
-    private sealed record CliProbe(bool Runnable, string? Note);
+    /// <summary><paramref name="Note"/> is the English diagnostic; <paramref name="NoteCode"/> and <paramref name="NoteData"/> are what a client words.</summary>
+    private sealed record CliProbe(bool Runnable, string? Note, string? NoteCode = null, IReadOnlyDictionary<string, string>? NoteData = null);
+
+    private static IReadOnlyDictionary<string, string> Facts(params (string Name, string Value)[] facts) =>
+        facts.ToDictionary(fact => fact.Name, fact => fact.Value);
 
     /// <summary>
     /// Every channel of one harness that Core knows about, in the order the catalog declares them, with
@@ -483,18 +493,20 @@ public sealed class ControlPlaneService
                 && (ChatProtocols.Normalize(protocol) != ChatProtocols.Tui || _terminalHost.IsSupported)
                 && (ChatProtocols.Normalize(protocol) != ChatProtocols.HeadlessCli
                     || HarnessCatalog.HasVerifiedHeadlessEnvelope(harnessId));
-            return new ChannelFact(
-                channel,
-                protocol,
-                drivable,
-                drivable ? null : ChatProtocols.HarnessClientGap(protocol)
-                    ?? (ChatProtocols.Normalize(protocol) == ChatProtocols.HeadlessCli
-                        ? $"'{harnessId}' has no headless answer frame captured by this build"
-                        : null));
+            if (drivable) return new ChannelFact(channel, protocol, true, null);
+            // An undrivable channel always carries its reason: "cannot drive" on its own tells nobody what to do.
+            var normalized = ChatProtocols.Normalize(protocol);
+            return ChatProtocols.HarnessClientGap(protocol) is { } gap ? new ChannelFact(channel, protocol, false, gap)
+                : !ChatProtocols.IsDrivable(protocol)
+                    ? new ChannelFact(channel, protocol, false, $"this build has no client for protocol '{protocol}'", "protocol_unsupported")
+                : normalized == ChatProtocols.Tui
+                    ? new ChannelFact(channel, protocol, false, "this platform has no supported terminal host for a TUI session", "terminal_host_unsupported")
+                : new ChannelFact(channel, protocol, false, $"'{harnessId}' has no headless answer frame captured by this build", "headless_frame_unverified");
         }
     }
 
-    private sealed record ChannelFact(string? Channel, string Protocol, bool Drivable, string? Reason);
+    /// <summary><paramref name="Reason"/> is the English diagnostic; <paramref name="ReasonCode"/> is what a client words.</summary>
+    private sealed record ChannelFact(string? Channel, string Protocol, bool Drivable, string? Reason, string? ReasonCode = null);
 
     /// <summary>
     /// The protocols one harness actually offers: its declared channels plus, for the harnesses that
@@ -716,7 +728,8 @@ public sealed class ControlPlaneService
         if (run is { } runIdValue) q = q.Where(x => x.RunId == runIdValue);
         var rows = await q.ToListAsync(ct);
         rows.Sort((a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
-        var result = rows.Select(ToResponse).Cast<object>().ToList();
+        var retries = await RetryExecutionIdsAsync(db, rows, ct);
+        var result = rows.Select(row => ToResponse(row, retries)).Cast<object>().ToList();
         if (string.IsNullOrWhiteSpace(status) || string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase))
         {
             var permissions = await _authorization.ListPermissionRequestsAsync(null, run, null, ct).ConfigureAwait(false);
@@ -815,7 +828,7 @@ public sealed class ControlPlaneService
     {
         await using var db = await _lifecycle.CreateDbContextAsync(ct);
         var row = await db.ApprovalRequests.SingleOrDefaultAsync(x => x.Id == id && x.TenantId == Tenant.TenantId && x.WorkspaceId == Tenant.WorkspaceId, ct);
-        if (row is not null) return Results.Ok(ToResponse(row));
+        if (row is not null) return Results.Ok(ToResponse(row, await RetryExecutionIdsAsync(db, [row], ct)));
         var permission = await _authorization.GetPermissionRequestAsync(id, ct).ConfigureAwait(false);
         if (permission is null) return Results.NotFound();
         if (permission.Request.Status is not (PermissionRequestStatuses.AwaitingDelegate or PermissionRequestStatuses.AwaitingUser))
@@ -826,6 +839,20 @@ public sealed class ControlPlaneService
     public async Task<IResult> DecideApproval(Guid id, ApprovalDecisionRequestDto input, CancellationToken ct)
     {
         var permission = await _authorization.GetPermissionRequestAsync(id, ct).ConfigureAwait(false);
+        if (IsRunScope(input.Scope))
+        {
+            var spec = permission?.Request.Claim.Resource == "tool://" + CoreVirtualToolPolicy.SpecProposeToolId;
+            if (!spec)
+            {
+                await using var reviewDb = await _lifecycle.CreateDbContextAsync(ct);
+                spec = await (from approval in reviewDb.ApprovalRequests.AsNoTracking()
+                              join execution in reviewDb.ToolExecutions.AsNoTracking() on approval.ExecutionId equals execution.Id
+                              where approval.Id == id && approval.TenantId == Tenant.TenantId && approval.WorkspaceId == Tenant.WorkspaceId
+                                  && execution.ToolId == CoreVirtualToolPolicy.SpecProposeToolId
+                              select approval.Id).AnyAsync(ct);
+            }
+            if (spec) return Results.BadRequest(new { code = "spec_confirmation_scope", message = "Confirm this specification document once. Each subsequent document needs its own review." });
+        }
         if (permission is not null)
         {
             var approve = string.Equals(input.Decision, "approved", StringComparison.OrdinalIgnoreCase)
@@ -1070,14 +1097,26 @@ public sealed class ControlPlaneService
         return new RunScopeOutcome(row.Id, grant.Id, released);
     }
 
-    private static ApprovalResponseDto ToResponse(ApprovalRequestRecord row)
+    /// <summary>Executions behind these approvals that retry an unknown outcome; their approval rows carry a fixed retry sentence.</summary>
+    private static async Task<HashSet<Guid>> RetryExecutionIdsAsync(LifecycleDbContext db, IReadOnlyCollection<ApprovalRequestRecord> rows, CancellationToken ct)
+    {
+        var executionIds = rows.Where(row => row.ExecutionId is not null).Select(row => row.ExecutionId!.Value).Distinct().ToList();
+        if (executionIds.Count == 0) return [];
+        return (await db.ToolExecutions.AsNoTracking().Where(x => executionIds.Contains(x.Id) && x.Attempt > 1)
+            .Select(x => x.Id).ToListAsync(ct)).ToHashSet();
+    }
+
+    private static ApprovalResponseDto ToResponse(ApprovalRequestRecord row, IReadOnlySet<Guid> retryExecutions)
     {
         // Rows minted before the evidence digest landed decode to nothing and keep
         // showing only their stored summary — the projection never invents facts.
         var hasEvidence = ApprovalEvidenceProjector.TryDecode(row.ArgumentsDigest, out var evidence);
         return new ApprovalResponseDto
         {
-            Id = row.Id, ProjectId = row.ProjectId, SessionId = row.SessionId, RunId = row.RunId, TaskId = row.TaskId, AgentInstanceId = row.AgentInstanceId, ExecutionId = row.ExecutionId, Kind = row.Kind, ToolId = row.ToolId, Risk = row.Risk, Summary = row.Summary, Arguments = hasEvidence ? evidence.Arguments : string.Empty, Command = evidence.Command, Cwd = evidence.WorkingDirectory, ResourcePath = evidence.ResourcePath, Status = row.Status, RequestHash = row.RequestHash, ConsumedByExecutionId = row.ConsumedByExecutionId, Decision = row.Decision, DecisionReason = row.DecisionReason, DecidedAt = row.DecidedAt, ConsumedAt = row.ConsumedAt, ExpiresAt = row.ExpiresAt, CreatedAt = row.CreatedAt, UpdatedAt = row.UpdatedAt
+            Id = row.Id, ProjectId = row.ProjectId, SessionId = row.SessionId, RunId = row.RunId, TaskId = row.TaskId, AgentInstanceId = row.AgentInstanceId, ExecutionId = row.ExecutionId, Kind = row.Kind, ToolId = row.ToolId, Risk = row.Risk, Summary = row.Summary,
+            // The fixed sentences two mint sites store (a user action's approval, a retry after an unknown outcome).
+            SummaryCode = row.Kind == "user_tool" ? "user_requested" : row.ExecutionId is { } execution && retryExecutions.Contains(execution) ? "retry_after_unknown" : null,
+            Arguments = hasEvidence ? evidence.Arguments : string.Empty, Command = evidence.Command, Cwd = evidence.WorkingDirectory, ResourcePath = evidence.ResourcePath, Status = row.Status, RequestHash = row.RequestHash, ConsumedByExecutionId = row.ConsumedByExecutionId, Decision = row.Decision, DecisionReason = row.DecisionReason, DecidedAt = row.DecidedAt, ConsumedAt = row.ConsumedAt, ExpiresAt = row.ExpiresAt, CreatedAt = row.CreatedAt, UpdatedAt = row.UpdatedAt
         };
     }
 
@@ -1126,6 +1165,7 @@ public sealed class ControlPlaneService
             ToolId = resource.StartsWith("tool://", StringComparison.OrdinalIgnoreCase) ? resource[7..] : resource,
             Risk = value.Risk,
             Summary = evidence?.Summary ?? "Tool permission request requires authorization.",
+            SummaryCode = evidence is null ? "permission_request" : null,
             Arguments = evidence?.Arguments ?? JsonSerializer.Serialize(new { capability = value.Claim.Capability, action = value.Claim.Action, resource }),
             Command = evidence?.Command,
             Cwd = evidence?.WorkingDirectory,

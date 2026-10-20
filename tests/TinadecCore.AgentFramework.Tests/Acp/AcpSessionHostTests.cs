@@ -138,7 +138,7 @@ public sealed class AcpSessionHostTests : IDisposable
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
 
-        var root = Path.GetFullPath(Path.Combine(_contentRoot, "data", "harness-workspaces"));
+        var root = Path.GetFullPath(Path.Combine(_contentRoot, "temp", "harness"));
         Assert.StartsWith(root, Path.GetFullPath(host.ScratchDirectoryFor(first)), StringComparison.Ordinal);
         Assert.Equal(host.ScratchDirectoryFor(first), host.ScratchDirectoryFor(first));
         Assert.True(Directory.Exists(host.ScratchDirectoryFor(first)));

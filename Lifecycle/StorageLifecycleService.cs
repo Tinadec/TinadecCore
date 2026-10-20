@@ -12,7 +12,7 @@ namespace TinadecCore.Lifecycle;
 
 public sealed class StorageLifecycleService : IStorageMigrationParticipant
 {
-    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> RunLocks = new();
+    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> RunLocks = new();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private const int StreamAppendMaxAttempts = 8;
     private readonly IDbContextFactory<LifecycleDbContext> _dbFactory;
@@ -88,21 +88,30 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         Guid? parentRunId = null;
         Guid? parentTaskId = null;
         var runKind = string.IsNullOrWhiteSpace(options?.RunKind) ? "root" : options!.RunKind.Trim().ToLowerInvariant();
-        if (runKind is not ("root" or "execution_child"))
-            throw new ArgumentException("RunKind must be root or execution_child.", nameof(options));
+        if (runKind is not ("root" or "execution_child" or "correction_reopen"))
+            throw new ArgumentException("RunKind must be root, execution_child, or correction_reopen.", nameof(options));
         if (!string.IsNullOrWhiteSpace(options?.ParentRunId))
         {
-            if (!Guid.TryParse(options.ParentRunId, out var parsedParentRun) || parsedParentRun == Guid.Empty
-                || !Guid.TryParse(options.ParentTaskId, out var parsedParentTask) || parsedParentTask == Guid.Empty)
-                throw new ArgumentException("A child run requires valid parent_run_id and parent_task_id.", nameof(options));
+            if (!Guid.TryParse(options.ParentRunId, out var parsedParentRun) || parsedParentRun == Guid.Empty)
+                throw new ArgumentException("A child run requires a valid parent_run_id.", nameof(options));
+            Guid? parsedParentTask = null;
+            if (runKind == "execution_child")
+            {
+                if (!Guid.TryParse(options.ParentTaskId, out var taskId) || taskId == Guid.Empty)
+                    throw new ArgumentException("An execution child requires valid parent_task_id.", nameof(options));
+                parsedParentTask = taskId;
+            }
+            else if (runKind != "correction_reopen")
+            {
+                throw new ArgumentException("Only execution children may declare a parent task.", nameof(options));
+            }
             var parent = await db.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == parsedParentRun
                 && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId && x.SessionId == sessionId, cancellationToken).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("The parent run does not belong to this session boundary.");
-            if (RunStatusMachine.IsTerminal(parent.Status))
+            if (runKind == "execution_child" && RunStatusMachine.IsTerminal(parent.Status))
                 throw new InvalidOperationException("A terminal run cannot admit a child run.");
             parentRunId = parsedParentRun;
             parentTaskId = parsedParentTask;
-            runKind = "execution_child";
         }
         else if (runKind != "root")
         {
@@ -482,6 +491,22 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             query = query.Where(x => x.SessionId == id && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId);
         }
         var rows = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One run's events inside one session, filtered in the index query so a caller that
+    /// asks about a single run does not materialise the whole session journal.
+    /// </summary>
+    public async Task<IReadOnlyList<EventEnvelope>> ReplayRunEventsAsync(Guid sessionId, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var session = await _sessions.FindAsync(sessionId, cancellationToken).ConfigureAwait(false);
+        if (session is null) return [];
+        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var rows = await db.EventIndex.AsNoTracking()
+            .Where(x => x.SessionId == sessionId && x.RunId == runId
+                && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
         return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1146,6 +1171,13 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         var runs = await db.Runs.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
+        // One existence read for the whole pass, never one per record: the rescan replays every
+        // line of every event file, and the previous per-record AnyAsync cost one round trip per
+        // line (measured 3,247 trips / ~55 s mounting one real project scope, which the first page
+        // load waits behind). The set keeps the original global event_id test exactly: an event
+        // already indexed under a different run stays a skip, not a duplicate-key insert.
+        var known = (await db.EventIndex.AsNoTracking().Select(x => x.EventId)
+            .ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
         foreach (var run in runs)
         {
             var path = _paths.EventLog(run.Id);
@@ -1165,7 +1197,7 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                 {
                     var record = JsonSerializer.Deserialize<EventFileRecord>(bytes.AsSpan(offset, newline - offset), JsonOptions)
                         ?? throw new JsonException("Event record was empty.");
-                    if (!await db.EventIndex.AnyAsync(x => x.EventId == record.EventId, cancellationToken).ConfigureAwait(false))
+                    if (known.Add(record.EventId))
                     {
                         db.EventIndex.Add(new EventIndexRecord { EventId = record.EventId, TenantId = run.TenantId, WorkspaceId = run.WorkspaceId, RunId = record.RunId, SessionId = record.SessionId, ProjectId = record.ProjectId, EventType = record.EventType, Severity = record.Severity, Sequence = record.Sequence, TaskId = record.TaskId, ApprovalId = record.ApprovalId, ToolId = record.ToolId, Summary = record.Summary, SchemaVersion = record.Version, PayloadHash = Convert.ToHexString(SHA256.HashData(bytes.AsSpan(offset, newline - offset))).ToLowerInvariant(), RelativeFilePath = Path.Combine("events", run.Id + ".events.jsonl"), ByteOffset = offset, ByteLength = length, Timestamp = record.Timestamp });
                     }

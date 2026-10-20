@@ -69,6 +69,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
     private readonly IApprovalRules? _approvalRules;
     /// <summary>Per-member visibility into run internals (todo E5). Optional; an absent organization answers "unrestricted".</summary>
     private readonly ISessionOrganization? _organization;
+    private readonly IToolConfigurationResolver? _toolSettings;
+    private readonly IScopeStorageLocations? _storageLocations;
 
     public ToolDispatcher(
         IToolProvider provider,
@@ -90,7 +92,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         IEvidenceArchive? evidence = null,
         IEnvironmentRegistry? environments = null,
         IApprovalRules? approvalRules = null,
-        ISessionOrganization? organization = null)
+        ISessionOrganization? organization = null,
+        IToolConfigurationResolver? toolSettings = null,
+        IScopeStorageLocations? storageLocations = null)
     {
         _provider = provider;
         _scopeResolver = scopeResolver;
@@ -112,6 +116,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         _environments = environments;
         _approvalRules = approvalRules;
         _organization = organization;
+        _toolSettings = toolSettings;
+        _storageLocations = storageLocations;
     }
 
     public Task<ToolDispatchResultDto> ExecuteAsync(ToolDispatchRequestDto request, CancellationToken cancellationToken = default) =>
@@ -126,8 +132,17 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         {
             var scope = await _scopeResolver.ResolveAsync(
                 new ToolInvocationScopeRequest(runId, taskId, agentId, request.ToolId), cancellationToken).ConfigureAwait(false);
+            if (!MatchesStorageScope(scope)) return Blocked("The frozen run belongs to a different storage scope. Start a new run.", errorCategory: "frozen_storage_scope_mismatch");
             var descriptor = await FindV2ToolAsync(scope, request.ToolId, cancellationToken).ConfigureAwait(false);
             if (descriptor.Entry is null) return Blocked(descriptor.Error!);
+            if (scope.SpaceOptions is { MultiAgent: false } && CoreVirtualToolPolicy.IsTaskDispatch(request.ToolId))
+                return Blocked("Executor dispatch is disabled for this frozen spatial run.");
+            if (scope.SpaceOptions is { Worktree: false } && request.ToolId is "git_worktree_create" or "git_worktree_remove")
+                return Blocked("Independent worktree isolation is disabled for this frozen spatial run.");
+            if (CoreVirtualToolPolicy.IsSpecPropose(request.ToolId) && scope.SpaceOptions is not { SpecEnabled: true })
+                return Blocked("Specification review was not enabled for this run.");
+            if (CoreVirtualToolPolicy.IsSpecPropose(request.ToolId) && CoreSpecProposalTool.Validate(request.Params) is { } specError)
+                return Blocked(specError);
 
             var parametersJson = request.Params is { } parameters ? parameters.GetRawText() : "{}";
             if (!IsObjectOrNull(parametersJson)) return Blocked("Tool parameters must be a JSON object or null.");
@@ -190,6 +205,32 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 LaneKey: request.LaneKey), cancellationToken).ConfigureAwait(false);
             var execution = preparation.Execution;
 
+            // Announced once, as soon as the execution is durable and before governance answers:
+            // a call the policy parks, blocks or denies returns early below, and used to leave
+            // no "requested" line at all — exactly the calls a reader most needs to see.
+            if (!preparation.Existing)
+            {
+                // The conversation feed renders each call as a sentence ("Read src/a.ts", "Ran npm test").
+                // It gets the same redacted projection an approval shows — never the raw parameters.
+                var evidence = ApprovalEvidenceProjector.Project(descriptor.Entry.Id, execution.ParametersJson);
+                await AppendEventAsync(scope.RunId, "tool.execution.requested", $"Tool '{descriptor.Entry.Id}' requested.", new
+                {
+                    execution_id = execution.Id,
+                    task_id = scope.TaskId,
+                    agent_instance_id = scope.AgentInstanceId,
+                    tool_id = descriptor.Entry.Id,
+                    requires_approval = execution.RequiresApproval,
+                    mutates_workspace = execution.MutatesWorkspace,
+                    risk = execution.Risk,
+                    lane_key = execution.LaneKey,
+                    arguments_summary = evidence.Summary,
+                    resource_path = evidence.ResourcePath,
+                    command = evidence.Command,
+                    cwd = evidence.WorkingDirectory,
+                    query = ApprovalEvidenceProjector.QueryOf(evidence)
+                }, cancellationToken, scope.TaskId, descriptor.Entry.Id).ConfigureAwait(false);
+            }
+
             // High-risk writes receive the same pre-write snapshot guard as
             // explicit user actions. The execution was persisted first, so a
             // snapshot failure can durably block it without calling the provider.
@@ -203,7 +244,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 try
                 {
                     var snapshot = await _snapshots.CreateAsync(new WorkspaceSnapshotCreateRequest(
-                        scope.ProjectId, $"execution:{execution.Id:N}:prewrite"), cancellationToken).ConfigureAwait(false);
+                        scope.ProjectId, $"execution:{execution.Id:N}:prewrite", SourceRoots: scope.ToolExecutionContext?.WorkspaceRoots is { Count: > 0 } roots
+                            ? roots.Select(root => new WorkspaceSourceRoot(root.Id, root.Path)).ToArray() : null), cancellationToken).ConfigureAwait(false);
                     execution = await _executions.BindWorkspaceSnapshotAsync(
                         execution.Id, snapshot.Id, snapshot.WorkspaceHash, cancellationToken).ConfigureAwait(false);
                 }
@@ -291,18 +333,6 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
 
             if (!preparation.Existing)
             {
-                await AppendEventAsync(scope.RunId, "tool.execution.requested", $"Tool '{descriptor.Entry.Id}' requested.", new
-                {
-                    execution_id = execution.Id,
-                    task_id = scope.TaskId,
-                    agent_instance_id = scope.AgentInstanceId,
-                    tool_id = descriptor.Entry.Id,
-                    requires_approval = execution.RequiresApproval,
-                    mutates_workspace = execution.MutatesWorkspace,
-                    risk = execution.Risk,
-                    lane_key = execution.LaneKey
-                }, cancellationToken, scope.TaskId, descriptor.Entry.Id).ConfigureAwait(false);
-
                 if (execution.RequiresApproval)
                 {
                     await AppendEventAsync(scope.RunId, "approval.requested", $"Approval requested for tool '{descriptor.Entry.Id}'.", new
@@ -391,6 +421,12 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         {
             scope = await _scopeResolver.ResolveAsync(
                 new ToolInvocationScopeRequest(execution.RunId, execution.TaskId, execution.AgentInstanceId, execution.ToolId), cancellationToken).ConfigureAwait(false);
+            if (!MatchesStorageScope(scope))
+            {
+                const string scopeFailureMessage = "The frozen run belongs to a different storage scope. Its previous approval cannot be resumed here.";
+                await _executions.FailAsync(execution.Id, "failed", "frozen_storage_scope_mismatch", scopeFailureMessage, cancellationToken).ConfigureAwait(false);
+                return Blocked(scopeFailureMessage, execution, "frozen_storage_scope_mismatch");
+            }
             var found = await FindV2ToolAsync(scope, execution.ToolId, cancellationToken).ConfigureAwait(false);
             if (found.Entry is null)
             {
@@ -623,7 +659,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         // The wire timeout must cover the tool's own budget: a shell call with
         // timeout_ms above the configured default must not be killed by Core
         // before the tool's own deadline fires.
-        var timeout = ResolveWireTimeout(parameters, TimeSpan.FromSeconds(timeoutSeconds));
+        var timeout = scope.ToolExecutionContext is { } frozenSettings ? ToolSettingsSchema.WireBudget(frozenSettings.Settings, descriptor.Id, parameters, TimeSpan.FromSeconds(timeoutSeconds)) : ResolveWireTimeout(parameters, TimeSpan.FromSeconds(timeoutSeconds));
         var streaming = _provider as IToolProcessManager;
         var streams = streaming is not null && StreamingTools.Contains(descriptor.Id);
         ToolEventPump? pump = null;
@@ -646,7 +682,11 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     ToolId = descriptor.Id,
                     SessionId = execution.SessionId.ToString(),
                     Approved = execution.RequiresApproval,
-                    Params = parameters
+                    Params = parameters,
+                    ExecutionContext = scope.ToolExecutionContext is not null && _toolSettings is not null
+                        ? await _toolSettings.MaterializeForCallAsync(scope.ToolExecutionContext,
+                            (scope.AuthorizedToolManifest ?? []).Where(t => scope.AllowedTools.Contains("*") || scope.AllowedTools.Contains(t.Id, StringComparer.OrdinalIgnoreCase)).Select(t => t.Id).ToArray(), callToken, scope.RunId.ToString(), descriptor.Id, scope.ExecutionRoot).ConfigureAwait(false)
+                        : null
                 };
 
                 ToolWireResponseDto response;
@@ -716,7 +756,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 }
 
                 last = response;
-                var category = WireErrorCategory(response.Error);
+                var failureMessage = response.FailureMessage;
+                var category = WireErrorCategory(failureMessage);
                 var retry = safeReadRetry && (category is RunErrorTaxonomy.ToolTimeout or RunErrorTaxonomy.ToolProcessExit) && attempt <= retryLimit;
                 await AppendEventAsync(execution.RunId, "tool.execution.failed", $"Tool '{descriptor.Id}' failed ({category}).", new
                 {
@@ -725,6 +766,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     tool_id = descriptor.Id,
                     attempt,
                     category,
+                    message = SafeMessage(failureMessage),
                     retryable = retry
                 }, cancellationToken, execution.TaskId, descriptor.Id, retry ? "warning" : "error").ConfigureAwait(false);
                 if (!retry) break;
@@ -737,8 +779,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             if (pump is not null) await pump.CompleteAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
         }
 
-        var finalCategory = WireErrorCategory(last?.Error);
-        var message = SafeMessage(last?.Error);
+        var finalCategory = WireErrorCategory(last?.FailureMessage);
+        var message = SafeMessage(last?.FailureMessage);
         if (execution.MutatesWorkspace && finalCategory is RunErrorTaxonomy.ToolTimeout or RunErrorTaxonomy.ToolProcessExit)
         {
             // A mutating call that timed out or died may or may not have taken
@@ -793,7 +835,12 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             return await ExecuteTaskDispatchToolAsync(scope, wire, cancellationToken).ConfigureAwait(false);
         }
 
-        if (CoreVirtualToolPolicy.IsTaskWait(wire.ToolId) || CoreVirtualToolPolicy.IsPlanUpdate(wire.ToolId))
+        if (CoreVirtualToolPolicy.IsSpecPropose(wire.ToolId))
+            return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = true, Result = wire.Params };
+
+        if (CoreVirtualToolPolicy.IsTaskWait(wire.ToolId)
+            || CoreVirtualToolPolicy.IsPlanUpdate(wire.ToolId)
+            || CoreVirtualToolPolicy.IsCorrectionTrace(wire.ToolId))
         {
             // The run engine executes task_wait and plan_update against the task graph it owns;
             // reaching the dispatcher means the call came from outside a worker's tool loop.
@@ -1055,7 +1102,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             wire.ToolCallId, wire.ToolId, wire.Params)
         {
             // Organization tools act as the member this instance was enrolled as.
-            AgentInstanceId = scope.AgentInstanceId
+            AgentInstanceId = scope.AgentInstanceId,
+            BulletinBoardAllowed = scope.SpaceOptions?.BulletinBoard ?? true,
         }, cancellationToken).ConfigureAwait(false);
         if (!outcome.IsSuccess)
             return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = outcome.Error ?? "The chat tool call failed." };
@@ -1404,7 +1452,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     session_id = scope.SessionId,
                     project_id = binding.ProjectId,
                     root_path = binding.RootPath,
-                    project_created = binding.ProjectCreated
+                    project_created = binding.ProjectCreated,
+                    storage_id = binding.StorageId,
+                    transfer_status = binding.TransferStatus
                 }, cancellationToken, scope.TaskId, CoreWorkspaceTool.ToolId).ConfigureAwait(false);
             var result = JsonSerializer.SerializeToElement(new
             {
@@ -1413,7 +1463,11 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 path = binding.RootPath,
                 project_id = binding.ProjectId,
                 project_created = binding.ProjectCreated,
-                message = $"Workspace '{binding.ProjectName}' is ready at '{binding.RootPath}'; this conversation is now bound to it. New interactions run with the full tool set of that workspace."
+                storage_id = binding.StorageId,
+                transfer_status = binding.TransferStatus,
+                message = binding.TransferStatus == "pending"
+                    ? $"Workspace '{binding.ProjectName}' is ready at '{binding.RootPath}'. This run continues in its frozen user scope; the conversation transfers after the run reaches a terminal state."
+                    : $"Workspace '{binding.ProjectName}' is ready at '{binding.RootPath}'. New runs use its storage scope."
             });
             return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = true, Result = result };
         }
@@ -1638,6 +1692,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         return new Guid(bytes);
     }
 
+    private bool MatchesStorageScope(ToolInvocationScope scope) => _storageLocations is null
+        || scope.ToolExecutionContext is { } frozen && frozen.StorageId == _storageLocations.StorageId && frozen.StorageRoot == _storageLocations.Root;
+
     private async Task AppendEventAsync(Guid runId, string type, string summary, object payload, CancellationToken cancellationToken, Guid taskId, string toolId, string severity = "info")
     {
         try
@@ -1753,7 +1810,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         ToolExecutionSnapshot execution,
         ToolInvocationScope scope) =>
         ToolResourcePathRegistry.TryBuildResourceClaim(
-            descriptor.Id, execution.ParametersJson, scope.ExecutionRoot, descriptor.MutatesWorkspace);
+            descriptor.Id, execution.ParametersJson, scope.ExecutionRoot, descriptor.MutatesWorkspace, scope.ToolExecutionContext);
 
     private static ToolDispatchResultDto PreparedResult(ToolExecutionSnapshot execution, bool existing, DispatchAuthorization? authorization)
     {

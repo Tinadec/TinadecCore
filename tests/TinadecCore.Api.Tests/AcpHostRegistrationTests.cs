@@ -74,7 +74,7 @@ public sealed class AcpHostRegistrationTests : IAsyncLifetime
         var scratch = host.ScratchDirectoryFor(provider);
 
         Assert.StartsWith(
-            Path.GetFullPath(Path.Combine(_root, "data", "harness-workspaces")),
+            Path.GetFullPath(Path.Combine(_root, "temp", "harness")),
             Path.GetFullPath(scratch),
             StringComparison.Ordinal);
         Assert.True(Directory.Exists(scratch), "the host must create the governed directory, not only name it");
@@ -112,13 +112,13 @@ public sealed class AcpHostRegistrationTests : IAsyncLifetime
         Assert.Equal("AcpStdioChatClient", client.GetType().Name);
     }
 
-    private sealed class Factory : WebApplicationFactory<Program>
+    private sealed class Factory : IsolatedApiFactory
     {
         private readonly string _root;
 
         public Factory(string root) => _root = root;
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder) => builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["TinadecPersistence:Sqlite:DatabasePath"] = Path.Combine(_root, "tinadec.db"),
             ["TinadecPersistence:DataRoot"] = Path.Combine(_root, "data"),

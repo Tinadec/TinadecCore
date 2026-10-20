@@ -148,7 +148,7 @@ public sealed class AcpStdioChatClientTests : IDisposable
         Assert.Equal(1, pool.Count);
         Assert.Equal(2, pool.Latest.Prompts);
         Assert.Equal(scratch, host.ScratchDirectoryFor(provider));
-        Assert.StartsWith(Path.GetFullPath(Path.Combine(_contentRoot, "data", "harness-workspaces")), scratch, StringComparison.Ordinal);
+        Assert.StartsWith(Path.GetFullPath(Path.Combine(_contentRoot, "temp", "harness")), scratch, StringComparison.Ordinal);
         await host.DisposeAsync();
     }
 

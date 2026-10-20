@@ -214,6 +214,14 @@ public sealed class MarketCatalogEntryDto
 
     [JsonPropertyName("install_blocker")]
     public string? InstallBlocker { get; init; }
+
+    /// <summary>Stable identifier of <see cref="InstallBlocker"/> (for example <c>version_unpinned</c>); clients word
+    /// it with <see cref="InstallBlockerData"/>, InstallBlocker stays the English diagnostic.</summary>
+    [JsonPropertyName("install_blocker_code")]
+    public string? InstallBlockerCode { get; init; }
+
+    [JsonPropertyName("install_blocker_data")]
+    public IReadOnlyDictionary<string, string>? InstallBlockerData { get; init; }
 }
 
 /// <summary>
@@ -223,6 +231,8 @@ public sealed class MarketCatalogEntryDto
 /// </summary>
 public sealed class MarketInstallRequestDto
 {
+    [JsonPropertyName("scope")]
+    public string Scope { get; init; } = "shared";
     [JsonPropertyName("project_id")]
     public string? ProjectId { get; init; }
 }
@@ -235,6 +245,14 @@ public sealed class MarketInstallRequestDto
 /// </summary>
 public sealed class MarketInstallProposalDto
 {
+    [JsonPropertyName("scope")]
+    public string Scope { get; init; } = "project";
+    [JsonPropertyName("resource_id")]
+    public Guid? ResourceId { get; init; }
+    [JsonPropertyName("package_hash")]
+    public string? PackageHash { get; init; }
+    [JsonPropertyName("package_files")]
+    public IReadOnlyList<ToolSkillPackageFileDto> PackageFiles { get; init; } = [];
     [JsonPropertyName("id")]
     public string Id { get; init; } = string.Empty;
 
@@ -333,6 +351,16 @@ public sealed class MarketEnvironmentRequestDto
 /// </summary>
 public sealed class MarketInstallationDto
 {
+    [JsonPropertyName("scope")]
+    public string Scope { get; init; } = "project";
+    [JsonPropertyName("resource_id")]
+    public Guid? ResourceId { get; init; }
+    [JsonPropertyName("package_hash")]
+    public string? PackageHash { get; init; }
+    [JsonPropertyName("package_files")]
+    public IReadOnlyList<ToolSkillPackageFileDto> PackageFiles { get; init; } = [];
+    [JsonPropertyName("availability")]
+    public string Availability { get; init; } = "pending";
     [JsonPropertyName("id")]
     public string Id { get; init; } = string.Empty;
 

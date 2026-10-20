@@ -14,7 +14,7 @@ using TinadecCore.Persistence;
 
 namespace TinadecCore.Api.Tests;
 
-public sealed class StorageApiTests : IAsyncLifetime
+public sealed partial class StorageApiTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "tinadec-core-storage-tests", Guid.NewGuid().ToString("N"));
     private StorageFactory? _factory;
@@ -32,6 +32,228 @@ public sealed class StorageApiTests : IAsyncLifetime
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
         return Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task MissingDefaultMode_CreateAndClearReturnClassifiedProblemsWithoutPartialWrites()
+    {
+        using var client = _factory!.CreateClient();
+        var store = _factory.Services.GetRequiredService<ProjectSessionStore>();
+        using var existing = await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Original" });
+        Assert.Equal(HttpStatusCode.Created, existing.StatusCode);
+        var existingBody = await existing.Content.ReadFromJsonAsync<JsonElement>();
+        var sessionId = existingBody.GetProperty("id").GetGuid();
+        var session = (await store.GetSessionAsync(sessionId))!;
+
+        // This legacy API factory owns an isolated database without TOML projections. Remove
+        // only its default pointer; the published mode and existing conversation remain intact.
+        await using (var cfg = await _factory.Services.GetRequiredService<IDbContextFactory<TinadecCore.AgentConfiguration.AgentConfigurationDbContext>>().CreateDbContextAsync())
+        {
+            var defaults = await cfg.WorkspaceDefaults.Where(x => x.Status == "active" && x.ArchivedAt == null).ToListAsync();
+            Assert.NotEmpty(defaults);
+            foreach (var row in defaults) row.DefaultModeVersionId = null;
+            await cfg.SaveChangesAsync();
+        }
+
+        using var created = await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Must not save" });
+        await AssertMissingDefaultModeProblemAsync(created,
+            "A published default Agent Mode must be configured before creating a session.");
+        Assert.Equal(sessionId, Assert.Single(await store.ListSessionsAsync(null)).Id);
+
+        using var cleared = await client.PatchAsJsonAsync($"/api/v1/sessions/{sessionId}", new
+        {
+            title = "Must not rename", clear_mode_version = true, expected_settings_revision = session.SettingsRevision
+        });
+        await AssertMissingDefaultModeProblemAsync(cleared, "No published default mode is configured.");
+        var stored = await store.GetSessionAsync(sessionId);
+        Assert.Equal(session.Title, stored!.Title);
+        Assert.Equal(session.ModeVersionId, stored.ModeVersionId);
+        Assert.Equal(session.SettingsRevision, stored.SettingsRevision);
+        Assert.Equal(sessionId, Assert.Single(await store.ListSessionsAsync(null)).Id);
+
+        static async Task AssertMissingDefaultModeProblemAsync(HttpResponseMessage response, string message)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+            var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("agent_mode_not_configured", problem.GetProperty("code").GetString());
+            Assert.Equal(message, problem.GetProperty("message").GetString());
+            Assert.Equal(message, problem.GetProperty("detail").GetString());
+            Assert.Equal("user_action_required", problem.GetProperty("category").GetString());
+            Assert.False(problem.GetProperty("retryable").GetBoolean());
+            Assert.Contains(problem.GetProperty("actions").EnumerateArray(), action => action.GetString() == "open_settings");
+            Assert.False(string.IsNullOrWhiteSpace(problem.GetProperty("trace_id").GetString()));
+        }
+    }
+
+    /// <summary>
+    /// A free conversation has no project, and renaming it must not require a published Agent
+    /// Mode: the title-only PATCH is how the sidebar's rename affordance reaches Core.
+    /// </summary>
+    [Fact]
+    public async Task FreeConversation_RenamesWithoutAProjectOrMode()
+    {
+        var client = _factory!.CreateClient();
+        var created = await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Free chat" });
+        if (created.StatusCode == HttpStatusCode.Conflict)
+        {
+            // A free session still needs one published default mode to exist at all; when the
+            // isolated store has none, there is nothing to rename and the guard is honest.
+            Assert.Contains("agent_mode_not_configured", await created.Content.ReadAsStringAsync());
+            return;
+        }
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var session = await created.Content.ReadFromJsonAsync<JsonElement>();
+        // A free conversation is project-less: the property is present but null. Omitting it
+        // entirely would read as "unknown" rather than "deliberately unbound".
+        Assert.False(session.TryGetProperty("project_id", out var projectId) && projectId.ValueKind != JsonValueKind.Null);
+        var id = session.GetProperty("id").GetGuid();
+
+        var renamed = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { title = "Renamed free chat" });
+        Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+        var body = await renamed.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Renamed free chat", body.GetProperty("title").GetString());
+
+        // The rename must be durable across a fresh listing, not just echoed back.
+        var listed = await client.GetFromJsonAsync<JsonElement[]>("/api/v1/sessions");
+        Assert.Equal("Renamed free chat", listed!.Single(row => row.GetProperty("id").GetGuid() == id).GetProperty("title").GetString());
+    }
+
+    [Fact]
+    public async Task ComposerSettings_AreDurableScopedAndRevisionChecked()
+    {
+        var client = _factory!.CreateClient();
+        var created = await client.PostAsJsonAsync("/api/v1/sessions", new { view_mode = "space", permission_mode = "ask" });
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var session = await created.Content.ReadFromJsonAsync<JsonElement>();
+        var id = session.GetProperty("id").GetGuid();
+        Assert.False(session.GetProperty("space_options").GetProperty("multi_agent").GetBoolean());
+        Assert.Equal(0, session.GetProperty("settings_revision").GetInt64());
+        var updated = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new
+        {
+            permission_mode = "full-access",
+            space_options = new { plan_first = true, multi_agent = true, bulletin_board = true },
+            expected_settings_revision = 0
+        });
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        var body = await updated.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(1, body.GetProperty("settings_revision").GetInt64());
+        Assert.True(body.GetProperty("space_options").GetProperty("plan_first").GetBoolean());
+        var stale = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { permission_mode = "default", expected_settings_revision = 0 });
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        Assert.Equal("session_settings_conflict", (await stale.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        var staleSend = await client.PostAsJsonAsync($"/api/v1/sessions/{id}/interactions", new
+        {
+            content = "Must not be admitted with stale choices", expected_settings_revision = 0,
+            space_options = new { plan_first = false }, permission_mode = "default"
+        });
+        Assert.Equal(HttpStatusCode.Conflict, staleSend.StatusCode);
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{id}/messages"))!);
+        var titleOnly = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { title = "Renamed", expected_settings_revision = 1 });
+        Assert.Equal(HttpStatusCode.OK, titleOnly.StatusCode);
+        var reference = await _factory.Services.GetRequiredService<ISessionLocator>().FindAsync(id);
+        Assert.Equal("full-access", reference!.PermissionMode);
+        Assert.True(reference.SpaceOptions!.PlanFirst);
+        Assert.True(reference.SpaceOptions.MultiAgent);
+        Assert.True(reference.SpaceOptions.BulletinBoard);
+        Assert.Equal(2, reference.SettingsRevision);
+        var fresh = await client.GetFromJsonAsync<JsonElement[]>("/api/v1/sessions");
+        Assert.True(fresh!.Single(x => x.GetProperty("id").GetGuid() == id).GetProperty("space_options").GetProperty("plan_first").GetBoolean());
+    }
+
+    [Fact]
+    public async Task ComposerSettings_RejectFlatOptionsAndInvalidUpdatesWithoutPartialWrites()
+    {
+        var client = _factory!.CreateClient();
+        var badCreate = await client.PostAsJsonAsync("/api/v1/sessions", new { space_options = new { plan_first = true } });
+        Assert.Equal(HttpStatusCode.BadRequest, badCreate.StatusCode);
+        var created = await (await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Original" })).Content.ReadFromJsonAsync<JsonElement>();
+        var id = created.GetProperty("id").GetGuid();
+        var badPatch = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { title = "Must not save", space_options = new { plan_first = true } });
+        Assert.Equal(HttpStatusCode.BadRequest, badPatch.StatusCode);
+        var badPermission = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { title = "Also must not save", permission_mode = "anything" });
+        Assert.Equal(HttpStatusCode.BadRequest, badPermission.StatusCode);
+        var badInteraction = await client.PostAsJsonAsync($"/api/v1/sessions/{id}/interactions", new { content = "Do work", space_options = new { plan_first = true } });
+        Assert.Equal(HttpStatusCode.BadRequest, badInteraction.StatusCode);
+        var stored = await _factory.Services.GetRequiredService<ProjectSessionStore>().GetSessionAsync(id);
+        Assert.Equal("Original", stored!.Title);
+        Assert.Equal(0, stored.SettingsRevision);
+        Assert.Null(stored.SpaceOptionsJson);
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{id}/messages"))!);
+    }
+
+    [Fact]
+    public async Task ComposerSettings_ClearModelIsExplicitAndSpaceUsesOneDefault()
+    {
+        var client = _factory!.CreateClient();
+        var created = await (await client.PostAsJsonAsync("/api/v1/sessions", new { view_mode = "space" })).Content.ReadFromJsonAsync<JsonElement>();
+        var id = created.GetProperty("id").GetGuid();
+        var providerId = Guid.NewGuid();
+        await using (var db = await _factory.Services.GetRequiredService<IDbContextFactory<MemoryDbContext>>().CreateDbContextAsync())
+        {
+            var row = await db.Sessions.SingleAsync(x => x.Id == id);
+            row.MeetingModelOverrideProviderInstanceId = providerId;
+            row.MeetingModelOverrideModel = "previous-model";
+            row.SpaceOptionsJson = null;
+            await db.SaveChangesAsync();
+        }
+        var omitted = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { title = "Renamed" });
+        Assert.Equal(HttpStatusCode.OK, omitted.StatusCode);
+        var reference = await _factory.Services.GetRequiredService<ISessionLocator>().FindAsync(id);
+        Assert.Equal(providerId, reference!.MeetingModelOverride!.ProviderInstanceId);
+        Assert.Equal(new SpaceRunOptions(), reference.SpaceOptions);
+        var clear = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { clear_meeting_model_override = true, permission_mode = "default", expected_settings_revision = 1 });
+        Assert.Equal(HttpStatusCode.OK, clear.StatusCode);
+        reference = await _factory.Services.GetRequiredService<ISessionLocator>().FindAsync(id);
+        Assert.Null(reference!.MeetingModelOverride);
+        Assert.Equal(new SpaceRunOptions(), reference.SpaceOptions);
+        Assert.Equal("default", reference.PermissionMode);
+        var resetMode = await client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { clear_mode_version = true, expected_settings_revision = reference.SettingsRevision });
+        Assert.Equal(HttpStatusCode.OK, resetMode.StatusCode);
+        Assert.Equal(created.GetProperty("mode_version_id").GetGuid(), (await resetMode.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("mode_version_id").GetGuid());
+    }
+
+    [Fact]
+    public async Task ComposerSettings_ConcurrentChangesWithSameRevisionHaveOneWinner()
+    {
+        var client = _factory!.CreateClient();
+        var session = await (await client.PostAsJsonAsync("/api/v1/sessions", new { view_mode = "space" })).Content.ReadFromJsonAsync<JsonElement>();
+        var id = session.GetProperty("id").GetGuid();
+        var responses = await Task.WhenAll(
+            client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { permission_mode = "ask", expected_settings_revision = 0 }),
+            client.PatchAsJsonAsync($"/api/v1/sessions/{id}", new { permission_mode = "deny", expected_settings_revision = 0 }));
+        Assert.Single(responses, x => x.StatusCode == HttpStatusCode.OK);
+        Assert.Single(responses, x => x.StatusCode == HttpStatusCode.Conflict);
+    }
+
+    [Fact]
+    public async Task SessionViewMode_IsFrozenAtCreation_AndHistoriesRemainSeparate()
+    {
+        var client = _factory!.CreateClient();
+        var flat = await (await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Flat" })).Content.ReadFromJsonAsync<JsonElement>();
+        var spaceResponse = await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Space", view_mode = "space" });
+        Assert.Equal(HttpStatusCode.Created, spaceResponse.StatusCode);
+        var space = await spaceResponse.Content.ReadFromJsonAsync<JsonElement>();
+        var flatId = flat.GetProperty("id").GetGuid();
+        var spaceId = space.GetProperty("id").GetGuid();
+        Assert.NotEqual(flatId, spaceId);
+        Assert.Equal("flat", flat.GetProperty("view_mode").GetString());
+        Assert.Equal("space", space.GetProperty("view_mode").GetString());
+        await client.PostAsJsonAsync($"/api/v1/sessions/{flatId}/messages", new { content = "Only flat" });
+        Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>($"/api/v1/sessions/{spaceId}/messages"))!);
+        // The update contract cannot convert a conversation to the other family.
+        await client.PatchAsJsonAsync($"/api/v1/sessions/{spaceId}", new { title = "Renamed", view_mode = "flat" });
+        var list = await client.GetFromJsonAsync<JsonElement[]>("/api/v1/sessions");
+        Assert.Equal("space", list!.Single(x => x.GetProperty("id").GetGuid() == spaceId).GetProperty("view_mode").GetString());
+        var invalid = await client.PostAsJsonAsync("/api/v1/sessions", new { title = "Invalid", view_mode = "unknown" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        await using var db = await _factory.Services.GetRequiredService<IDbContextFactory<MemoryDbContext>>().CreateDbContextAsync();
+        Assert.Equal("space", (await db.Sessions.SingleAsync(x => x.Id == spaceId)).ViewMode);
+        var legacy = await db.Sessions.SingleAsync(x => x.Id == flatId);
+        legacy.ViewMode = null;
+        await db.SaveChangesAsync();
+        list = await client.GetFromJsonAsync<JsonElement[]>("/api/v1/sessions");
+        Assert.Equal("flat", list!.Single(x => x.GetProperty("id").GetGuid() == flatId).GetProperty("view_mode").GetString());
     }
 
     [Fact]
@@ -552,14 +774,13 @@ public sealed class StorageApiTests : IAsyncLifetime
         Assert.Single(idempotentChunks.Select(item => item.Sequence).Distinct());
     }
 
-    private sealed class StorageFactory : WebApplicationFactory<Program>
+    private sealed class StorageFactory : IsolatedApiFactory
     {
         private readonly string _root;
         public StorageFactory(string root) => _root = root;
 
-        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        protected override void ConfigureIsolatedWebHost(IWebHostBuilder builder)
         {
-            builder.UseSetting(WebHostDefaults.EnvironmentKey, "Testing");
             builder.ConfigureLogging(logging =>
             {
                 logging.ClearProviders();

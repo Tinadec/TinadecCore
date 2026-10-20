@@ -373,7 +373,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
             var supervisorDefinition = RequiredAgent(configuration.OperationAgents, "supervisor");
             var supervisorInstance = await EnsureSupervisorAgentAsync(run, configuration, checkpoint, supervisorDefinition, cancellationToken).ConfigureAwait(false);
             checkpoint.SupervisorAgentId = supervisorInstance.Id;
-            var context = await BuildContextAsync(run, configuration, supervisorDefinition.Id, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
+            var context = await BuildContextAsync(run, configuration, supervisorDefinition, checkpoint.UserGoal, cancellationToken).ConfigureAwait(false);
             var assembly = await AssemblePromptAsync(configuration, supervisorDefinition, context, cancellationToken).ConfigureAwait(false);
             var supervisor = new SupervisionAgent(CreateModelFactory(configuration, checkpoint, supervisorDefinition,
                 supervisorInstance.Id, supervisorInstance.ParentInstanceId), _logger);
@@ -1114,7 +1114,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                 ExpectedContextRevision: null,
                 MeetingModelOverride: payload.MeetingModelOverride,
                 ModeVersionId: payload.ModeVersionId,
-                QueueBehindActiveRun: true), cancellationToken).ConfigureAwait(false);
+                QueueBehindActiveRun: true, SpaceOptions: payload.SpaceOptions,
+                SessionSettingsCaptured: true), cancellationToken).ConfigureAwait(false);
             await AppendEventAsync(runId, "interaction.queued_executed",
                 "A queued interaction was admitted as its own run once this run finished.",
                 new { directive_id = directive.Id, released_run_id = submission.RunId, existing = submission.Existing }, cancellationToken).ConfigureAwait(false);
@@ -1155,7 +1156,8 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         string? ClientMessageId,
         string? PermissionMode,
         Guid? ModeVersionId,
-        SessionModelOverride? MeetingModelOverride);
+        SessionModelOverride? MeetingModelOverride,
+        SpaceRunOptions? SpaceOptions);
 
     internal static QueuedInteractionPayload? ParseQueuedInteractionPayload(string payloadJson)
     {
@@ -1196,12 +1198,17 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
                     : null;
                 meetingModelOverride = new SessionModelOverride(providerInstanceId, model);
             }
+            SpaceRunOptions? spaceOptions = null;
+            if (root.TryGetProperty("space_options", out var optionsValue) && optionsValue.ValueKind != JsonValueKind.Null)
+                spaceOptions = optionsValue.Deserialize<SpaceRunOptions>(new JsonSerializerOptions(JsonSerializerDefaults.Web)
+                    { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow });
             return new QueuedInteractionPayload(
                 content,
                 clientMessageId,
                 permissionMode,
                 modeVersionId,
-                meetingModelOverride);
+                meetingModelOverride,
+                spaceOptions);
         }
         catch (JsonException)
         {
@@ -1484,7 +1491,7 @@ internal sealed partial class FullDuplexRunEngine : BackgroundService, IFullDupl
         CancellationToken cancellationToken)
     {
         var plannerDefinition = RequiredAgent(configuration.ExecutionAgents, "task_planner");
-        var context = await BuildContextAsync(run, configuration, plannerDefinition.Id, laneGoal, cancellationToken).ConfigureAwait(false);
+        var context = await BuildContextAsync(run, configuration, plannerDefinition, laneGoal, cancellationToken).ConfigureAwait(false);
         var assembly = await AssemblePromptAsync(configuration, plannerDefinition, context, cancellationToken).ConfigureAwait(false);
         await AppendEventAsync(Guid.Parse(run.RunId), "context.packed",
             $"Lane '{laneKey}' planner context assembled.", new
