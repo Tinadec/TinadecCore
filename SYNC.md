@@ -6,6 +6,11 @@ source_tree: 6cec32a9bde694bbb520507ae20e52a160a79faf
 synced_at: 2026-10-20T04:12:23Z
 product: core
 license: MIT (unchanged from source)
+target_branch: Office
+
+## Branch policy
+
+Office-originated syncs land on this repository's local `Office` branch. `main` is the curated branch and only receives deliberate merges from `Office`. The source-side `scripts/sync-tinadec-core.mjs --commit` refuses to commit unless the mirror is on `Office` (override with `TINADEC_CORE_SYNC_BRANCH`); switch with `git -C ../TinadecCore switch Office` before syncing. The 2026-10-20 sync commit already exists on both branches; subsequent syncs are Office-only until merged.
 
 ## Sync scope
 
