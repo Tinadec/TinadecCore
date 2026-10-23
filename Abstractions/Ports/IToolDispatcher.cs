@@ -369,11 +369,9 @@ public sealed record ToolExecutionSnapshot(
     Guid? WorkspaceSnapshotId = null,
     string? WorkspaceSnapshotHash = null,
     string? LaneKey = null,
-    /// <summary>
-    /// Embedded outcome flag for tools whose result payload carries its own
-    /// success field (e.g. <c>shell</c> reported a non-zero exit). Null when the
-    /// tool reports no embedded outcome. Independent of <see cref="Status"/>.
-    /// </summary>
+    // Embedded outcome flag for tools whose result payload carries its own
+    // success field (e.g. `shell` reported a non-zero exit). Null when the
+    // tool reports no embedded outcome. Independent of Status.
     bool? ToolSuccess = null);
 
 /// <summary>

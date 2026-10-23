@@ -58,7 +58,7 @@ TinadecCore is a strong fit if you:
 
 ## Packages
 
-Four projects are the public, packable surface (`IsPackable=true`):
+The public surface is four packages:
 
 | Package | Role |
 |---------|------|
@@ -67,21 +67,24 @@ Four projects are the public, packable surface (`IsPackable=true`):
 | `TinadecCore.Runtime` | The full composition root; MAF 1.18 enters only through the internal DmaEA adapter |
 | `TinadecCore.AspNetCore` | Mountable ASP.NET Core HTTP layer (`AddTinadecCoreHttp()` / `MapTinadecCore()`) for any host |
 
-Everything else in `TinadecCore/` is MIT too, but implementation packages: restore them from the same feed as Runtime, don't treat them as a stable API. Nothing is published to nuget.org yet — build from source today:
+```bash
+dotnet add package TinadecCore.Runtime
+dotnet add package TinadecCore.AspNetCore
+```
+
+The first preview is `0.1.0-preview.1`. Everything else in `TinadecCore/` is MIT too, but those are implementation packages: `TinadecCore.Runtime` restores them from the same feed, they are unlisted from search, and they are not a stable API.
+
+To build and pack from source:
 
 ```powershell
 Remove-Item Env:Version -ErrorAction SilentlyContinue
 dotnet restore TinadecCore.slnx
 dotnet build TinadecCore.slnx --no-restore
 dotnet test TinadecCore.slnx --no-build
-
-dotnet pack Contracts/TinadecCore.Contracts.csproj -c Release --no-restore
-dotnet pack Abstractions/TinadecCore.Abstractions.csproj -c Release --no-restore
-dotnet pack Runtime/TinadecCore.Runtime.csproj -c Release --no-restore
-dotnet pack AspNetCore/TinadecCore.AspNetCore.csproj -c Release --no-restore
+dotnet pack TinadecCore.slnx -c Release --no-restore
 ```
 
-Standalone API host and container slicing are documented in the [packaging & standalone deployment guide](https://github.com/Tinadec/TinadecOffice/blob/main/docs/tinadec-core-packaging.zh-CN.md).
+Release flow, package boundaries, and standalone API deployment are documented in the [packaging guide](docs/tinadec-core-packaging.zh-CN.md).
 
 ## Why this repository exists
 

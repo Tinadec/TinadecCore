@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using TinadecCore.Abstractions.Ports;
+using TinadecCore.DmaEA;
 using TinadecCore.Persistence;
 using Tomlyn;
 using Tomlyn.Model;
@@ -175,8 +176,9 @@ public sealed class StorageScopeInitializer
 
     private static void EnsureRuntime(IScopeStorageLocations scope)
     {
-        var bundled = Path.Combine(AppContext.BaseDirectory, "Configuration", "default-agent-runtime.toml");
-        ScopeConfigurationInitialization.Ensure(scope, "runtime", () => File.ReadAllText(bundled));
+        // A package consumer has no Configuration directory next to its binaries; the baseline
+        // it cannot see is the one embedded in TinadecCore.DmaEA.
+        ScopeConfigurationInitialization.Ensure(scope, "runtime", AgentRuntimeBaseline.Read);
         // Seeding only covers a scope that has no document yet. An established one keeps the
         // policy it was created with, so the shipped numbers reach it through the idempotent
         // upgrade (values still equal to the old defaults only).

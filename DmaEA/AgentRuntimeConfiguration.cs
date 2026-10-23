@@ -353,10 +353,18 @@ public sealed class AgentRuntimeConfigurationStore : IAgentRuntimeConfiguration,
         _logger = logger;
         // Persistence locations also exist in embedded hosts. Only registration
         // of the editing authority makes runtime.toml a required scope document.
-        _path = documents is null ? ResolvePath(configuration["TinadecAgent:ProfileConfigPath"])
+        var configuredPath = configuration["TinadecAgent:ProfileConfigPath"];
+        _path = documents is null ? ResolvePath(configuredPath)
             : Path.Combine((locations ?? throw new InvalidOperationException("Scope configuration documents require storage locations.")).Config, "runtime.toml");
-        _current = LoadSnapshot(_path, Interlocked.Increment(ref _version));
-        _diagnostic = new("ready", $"Loaded runtime configuration v{_current.Version} ({_current.ContentHash[..12]}).", _path, DateTimeOffset.UtcNow);
+        var version = Interlocked.Increment(ref _version);
+        // Only the default location may fall back to the embedded copy. A path an operator
+        // configured, or a scope document the editing authority established, that is missing
+        // stays an error: silently running a different policy than the one named is worse.
+        var hasFile = documents is not null || !string.IsNullOrWhiteSpace(configuredPath) || File.Exists(_path);
+        _current = hasFile ? LoadSnapshot(_path, version) : LoadEmbeddedSnapshot(_path, version);
+        _diagnostic = new("ready", hasFile
+            ? $"Loaded runtime configuration v{_current.Version} ({_current.ContentHash[..12]})."
+            : $"Loaded embedded runtime configuration v{_current.Version} ({_current.ContentHash[..12]}); there is no editable copy at '{_path}'.", _path, DateTimeOffset.UtcNow);
 
         var directory = Path.GetDirectoryName(_path);
         if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
@@ -424,7 +432,7 @@ public sealed class AgentRuntimeConfigurationStore : IAgentRuntimeConfiguration,
     private static string ResolvePath(string? configured)
     {
         if (!string.IsNullOrWhiteSpace(configured)) return Path.GetFullPath(configured);
-        return Path.Combine(AppContext.BaseDirectory, "Configuration", "default-agent-runtime.toml");
+        return AgentRuntimeBaseline.ShippedPath;
     }
 
     internal static AgentRuntimeConfigurationSnapshot LoadSnapshot(string path, long version)
@@ -433,6 +441,13 @@ public sealed class AgentRuntimeConfigurationStore : IAgentRuntimeConfiguration,
         var text = File.ReadAllText(path, Encoding.UTF8);
         return LoadSnapshotText(text, path, version);
     }
+
+    /// <summary>
+    /// Reads the baseline embedded in <c>TinadecCore.DmaEA</c>. A package consumer does not get
+    /// the content file through a transitive reference, so this is the only copy it has.
+    /// </summary>
+    internal static AgentRuntimeConfigurationSnapshot LoadEmbeddedSnapshot(string path, long version) =>
+        LoadSnapshotText(AgentRuntimeBaseline.ReadEmbedded(), path, version);
 
     internal static AgentRuntimeConfigurationSnapshot LoadSnapshotText(string text, string path, long version)
     {

@@ -1,0 +1,13 @@
+<Project>
+
+  <!-- Every packable project carries the same NuGet readme. This item lives in
+       .targets rather than .props because Directory.Build.props is evaluated
+       before each project body sets IsPackable. -->
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <None Include="$(MSBuildThisFileDirectory)docs/NUGET.md"
+          Pack="true"
+          PackagePath="NUGET.md"
+          Visible="false" />
+  </ItemGroup>
+
+</Project>

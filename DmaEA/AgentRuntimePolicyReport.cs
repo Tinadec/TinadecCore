@@ -59,10 +59,15 @@ public static class AgentRuntimePolicyReport
     /// </summary>
     private static AgentRuntimeConfigurationSnapshot? ReadBaseline(string bundledPath)
     {
-        if (string.IsNullOrWhiteSpace(bundledPath) || !File.Exists(bundledPath)) return null;
+        if (string.IsNullOrWhiteSpace(bundledPath)) return null;
         try
         {
-            return AgentRuntimeConfigurationStore.LoadSnapshot(bundledPath, 0);
+            if (File.Exists(bundledPath)) return AgentRuntimeConfigurationStore.LoadSnapshot(bundledPath, 0);
+            // Only the shipped location falls back to the embedded copy: NuGet does not deliver
+            // the content file to a transitive consumer, so a packaged host legitimately has no
+            // file there. A path the caller named explicitly stays "defaults unavailable".
+            if (!IsShippedBaselinePath(bundledPath)) return null;
+            return AgentRuntimeConfigurationStore.LoadSnapshotText(AgentRuntimeBaseline.ReadEmbedded(), bundledPath, 0);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or FormatException or OverflowException or ArgumentException)
         {
@@ -70,6 +75,11 @@ public static class AgentRuntimePolicyReport
         }
     }
 
+    private static bool IsShippedBaselinePath(string path) => string.Equals(
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)),
+        Path.TrimEndingDirectorySeparator(AgentRuntimeBaseline.ShippedPath),
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
     /// <summary>Location of the policy baseline this build ships.</summary>
-    public static string BundledPath => Path.Combine(AppContext.BaseDirectory, "Configuration", "default-agent-runtime.toml");
+    public static string BundledPath => AgentRuntimeBaseline.ShippedPath;
 }

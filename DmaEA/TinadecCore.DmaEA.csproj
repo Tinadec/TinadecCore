@@ -27,7 +27,20 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="Configuration\default-agent-runtime.toml" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The annotated baseline ships as a content file next to the binaries and is
+         embedded in this assembly. NuGet does not copy contentFiles from a
+         transitive package, so a consumer that only references Runtime/AspNetCore
+         has no file; AgentRuntimeBaseline.Read() falls back to the embedded copy
+         instead of throwing on the first AddTinadecCore(). Direct consumers of
+         this package still get the editable copy. -->
+    <None Include="Configuration\default-agent-runtime.toml"
+          CopyToOutputDirectory="PreserveNewest"
+          Pack="true"
+          PackagePath="contentFiles/any/any/Configuration/default-agent-runtime.toml"
+          PackageCopyToOutput="true" />
+    <EmbeddedResource Include="Configuration\default-agent-runtime.toml"
+                      LogicalName="TinadecCore.DmaEA.Configuration.default-agent-runtime.toml"
+                      Visible="false" />
   </ItemGroup>
 
   <ItemGroup>

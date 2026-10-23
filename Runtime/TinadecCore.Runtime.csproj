@@ -8,12 +8,13 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>TinadecCore.Runtime</RootNamespace>
-    <Description>Runtime: full composition of all TinadecCore modules.</Description>
+    <Description>Full TinadecCore composition root: durable agent runs, governance, tools, storage and model routing. Register with AddTinadecCore().</Description>
     <IsPackable>true</IsPackable>
     <PackageId>TinadecCore.Runtime</PackageId>
-    <PackageTags>tinadec;agent;runtime;dmaea;maf</PackageTags>
+    <PackageTags>tinadec;agent;runtime;dmaea;maf;orchestration</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageReadmeFile>tinadec-core-packaging.zh-CN.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1573;CS1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
@@ -42,10 +43,6 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Tomlyn" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <None Include="..\docs\tinadec-core-packaging.zh-CN.md" Pack="true" PackagePath="tinadec-core-packaging.zh-CN.md" />
   </ItemGroup>
 
 </Project>

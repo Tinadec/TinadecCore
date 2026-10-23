@@ -1,0 +1,114 @@
+name: core-pack
+
+on:
+  push:
+    branches: [main, Office]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, Office]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+jobs:
+  build:
+    name: build, test, pack
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Resolve package version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $version = "0.1.0-preview.1-ci.$env:GITHUB_RUN_NUMBER"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Package version: $version"
+
+      - name: Restore
+        run: dotnet restore TinadecCore.slnx
+
+      - name: Build
+        run: dotnet build TinadecCore.slnx -c Release --no-restore -p:Version=${{ steps.version.outputs.version }}
+
+      # The API suite is a ~1 hour, load-sensitive manual pre-release gate. The
+      # three deterministic suites below are the ones that must be green for a
+      # package to leave the building.
+      - name: Deterministic test suites
+        run: |
+          dotnet test tests/TinadecCore.Architecture.Tests/TinadecCore.Architecture.Tests.csproj -c Release --no-build
+          dotnet test tests/TinadecCore.Governance.Tests/TinadecCore.Governance.Tests.csproj -c Release --no-build
+          dotnet test tests/TinadecCore.AgentFramework.Tests/TinadecCore.AgentFramework.Tests.csproj -c Release --no-build
+
+      - name: Pack
+        run: dotnet pack TinadecCore.slnx -c Release --no-build -p:Version=${{ steps.version.outputs.version }}
+
+      - name: Verify the package graph from a clean consumer
+        shell: pwsh
+        run: pwsh -NoProfile -File ./scripts/verify-packages.ps1 -PackageVersion "${{ steps.version.outputs.version }}" -SkipPack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinadec-core-nuget
+          path: artifacts/packages/*
+          if-no-files-found: error
+
+  publish:
+    name: publish to nuget.org
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tinadec-core-nuget
+          path: artifacts/packages
+
+      - name: NuGet login (OIDC -> short-lived key)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          # nuget.org profile name, not an e-mail address. Add it as an Actions secret.
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Push packages and symbols
+        run: |
+          dotnet nuget push artifacts/packages/*.nupkg \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+          dotnet nuget push artifacts/packages/*.snupkg \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: Publish summary
+        run: |
+          echo "Published TinadecCore ${{ needs.build.outputs.version }} to nuget.org."
+          echo "Verify with: dotnet add package TinadecCore.AspNetCore --version ${{ needs.build.outputs.version }}"

@@ -106,6 +106,37 @@ public sealed class AgentRuntimePolicyReportTests : IDisposable
         Assert.Empty(comparison.Deviations);
     }
 
+    [Fact]
+    public void TheEmbeddedBaselineIsTheSameDocumentAsTheFileShippedNextToTheBinaries()
+    {
+        // A NuGet consumer of Runtime/AspNetCore has no content file (NuGet does not copy
+        // contentFiles transitively), so the embedded copy is the only baseline it can read.
+        // Both spellings must be one document: if they drifted, the policy report would call
+        // shipped values "changed" depending on how the host was delivered.
+        Assert.True(File.Exists(AgentRuntimeBaseline.ShippedPath));
+        var fromFile = AgentRuntimeConfigurationStore.LoadSnapshot(AgentRuntimeBaseline.ShippedPath, 1);
+        var fromEmbedded = AgentRuntimeConfigurationStore.LoadEmbeddedSnapshot("<embedded baseline>", 1);
+
+        // The content hash covers the whole document; record fields are compared only where
+        // equality is meaningful (string arrays and dictionaries inside the policy records
+        // compare by reference, so those are spelled out).
+        Assert.Equal(fromFile.ContentHash, fromEmbedded.ContentHash);
+        Assert.Equal(fromFile.Spawn, fromEmbedded.Spawn);
+        Assert.Equal(fromFile.Scheduling, fromEmbedded.Scheduling);
+        Assert.Equal(fromFile.Supervision, fromEmbedded.Supervision);
+        Assert.Equal(fromFile.Context, fromEmbedded.Context);
+        Assert.Equal(fromFile.Memory.CandidateOnly, fromEmbedded.Memory.CandidateOnly);
+        Assert.Equal(fromFile.Memory.RetrievalLimit, fromEmbedded.Memory.RetrievalLimit);
+        Assert.Equal(fromFile.Memory.AllowedScopes, fromEmbedded.Memory.AllowedScopes);
+        Assert.Equal(fromFile.Memory.AllowedKinds, fromEmbedded.Memory.AllowedKinds);
+        Assert.Equal(fromFile.Triggers, fromEmbedded.Triggers);
+        Assert.Equal(fromFile.Orchestration, fromEmbedded.Orchestration);
+        Assert.Equal(fromFile.Tools.MaxToolCalls, fromEmbedded.Tools.MaxToolCalls);
+        Assert.Equal(
+            fromFile.Tools.TaskRoundOverrides?.OrderBy(pair => pair.Key, StringComparer.Ordinal),
+            fromEmbedded.Tools.TaskRoundOverrides?.OrderBy(pair => pair.Key, StringComparer.Ordinal));
+    }
+
     private (AgentRuntimeConfigurationSnapshot Snapshot, string Path) Load(string text)
     {
         Directory.CreateDirectory(_directory);

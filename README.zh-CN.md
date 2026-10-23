@@ -67,21 +67,24 @@ TinadecCore 是 Tinadec 产品族的**底层框架**：一个模块化的 .NET 1
 | `TinadecCore.Runtime` | 完整组合根；MAF 1.18 仅经 DmaEA 内部适配层接入 |
 | `TinadecCore.AspNetCore` | 可挂载的 ASP.NET Core HTTP 层（`AddTinadecCoreHttp()` / `MapTinadecCore()`），任意宿主可嵌 |
 
-`TinadecCore/` 下其它模块同样 MIT，但属实现包：与 Runtime 从同一 feed 还原，别当稳定 API 用。目前尚未发布到 nuget.org——今天从源码构建：
+```bash
+dotnet add package TinadecCore.Runtime
+dotnet add package TinadecCore.AspNetCore
+```
+
+首个预览版是 `0.1.0-preview.1`。`TinadecCore/` 下其它模块同样 MIT，但属实现包：`TinadecCore.Runtime` 会从同一 feed 还原它们，它们在搜索中 unlist，且不是稳定 API。
+
+从源码构建与打包：
 
 ```powershell
 Remove-Item Env:Version -ErrorAction SilentlyContinue
 dotnet restore TinadecCore.slnx
 dotnet build TinadecCore.slnx --no-restore
 dotnet test TinadecCore.slnx --no-build
-
-dotnet pack Contracts/TinadecCore.Contracts.csproj -c Release --no-restore
-dotnet pack Abstractions/TinadecCore.Abstractions.csproj -c Release --no-restore
-dotnet pack Runtime/TinadecCore.Runtime.csproj -c Release --no-restore
-dotnet pack AspNetCore/TinadecCore.AspNetCore.csproj -c Release --no-restore
+dotnet pack TinadecCore.slnx -c Release --no-restore
 ```
 
-独立 API 宿主与容器切片见[打包与独立部署指南](https://github.com/Tinadec/TinadecOffice/blob/main/docs/tinadec-core-packaging.zh-CN.md)。
+发布流程、包边界与独立 API 部署见[打包与独立部署指南](docs/tinadec-core-packaging.zh-CN.md)。
 
 ## 这个仓库为什么存在
 

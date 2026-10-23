@@ -7,20 +7,46 @@
     <LangVersion>latest</LangVersion>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
-    <Version>0.1.0</Version>
-    <PackageVersion>0.1.0</PackageVersion>
+
+    <!-- Single source of truth for the package/assembly identity. CI overrides
+         this with -p:Version=<tag without the leading v>; do not add a separate
+         PackageVersion literal or a tag build will keep packing the default.
+         The explicit value also overrides the Android SDK's Version=V7.24.42SP3
+         environment variable. -->
+    <Version>0.1.0-preview.1</Version>
+    <!-- AssemblyVersion stays on the compatible major.minor.patch baseline; a
+         prerelease suffix is not valid here. Bump it only for a breaking ABI. -->
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+
     <IsPackable>false</IsPackable>
     <!-- API and test projects intentionally stay non-packable; solution-level
          pack should not turn that boundary into a warning. -->
     <WarnOnPackingNonPackableProject>false</WarnOnPackingNonPackableProject>
-    <!-- Override system env var Version=V7.24.42SP3 set by Android SDK -->
-    <AssemblyVersion>0.1.0.0</AssemblyVersion>
-    <FileVersion>0.1.0.0</FileVersion>
-    <RepositoryUrl>https://github.com/agent/TinadecOffice</RepositoryUrl>
+
+    <!-- nuget.org metadata shared by every packable project. -->
+    <RepositoryUrl>https://github.com/Tinadec/TinadecCore</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <PackageProjectUrl>https://github.com/Tinadec/TinadecCore</PackageProjectUrl>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <Authors>Lincube</Authors>
     <Copyright>Copyright (c) 2026 Lincube</Copyright>
+    <PackageTags>tinadec;agents;ai;dmaea;governance;multi-agent</PackageTags>
+    <PackageReadmeFile>NUGET.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <!-- Source-linkable symbol packages for every nupkg. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+
+    <!-- Keep all pack output in one place; artifacts/ is git-ignored. -->
+    <PackageOutputPath>$(MSBuildThisFileDirectory)artifacts/packages</PackageOutputPath>
+
+    <!-- Deterministic paths and embedded source in CI only. -->
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
 
 </Project>
