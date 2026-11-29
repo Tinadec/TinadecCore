@@ -1,16 +1,16 @@
 # SYNC PROVENANCE
 source_repo: TinadecOffice (github.com/Tinadec/TinadecOffice)
-source_commit: 1635b996
-source_commit_full: 1635b99671363752344092938f80a8fee7bc97df
-source_tree: cbf6172cd102d66dba61cbc97c55c57ba8007251
-synced_at: 2026-11-29T12:27:17Z
+source_commit: 5ec2709b
+source_commit_full: 5ec2709bee60fab390f85d6c261864491ba06f38
+source_tree: 42b551a01149e358b5e2f328346b3c1d5b93ddcd
+synced_at: 2026-11-29T13:26:50Z
 product: core
 license: MIT
 target_branch: Office
 
 ## Source and branch policy
 
-`source_tree` identifies `TinadecCore/` in the Office commit, not the entire Office tree. The corresponding standalone sync commit is `1ace1fd`. Syncs land on `Office`; `main` receives reviewed merges only.
+`source_tree` identifies `TinadecCore/` in the Office commit, not the entire Office tree. The corresponding standalone sync commit is `e4a61d2` (documentation-only sync of `README.md`, `README.zh-CN.md`, `TinaChat/README.md`, and `docs/tinadec-core-packaging.zh-CN.md` on top of code baseline `1635b996` / `1ace1fd`). Syncs land on `Office`; `main` receives reviewed merges only.
 
 The solution targets `net11.0`. Tinadec Harness is the independent agent runtime; all `Microsoft.Agents.AI*` dependencies have been removed. Projects, contracts, tests, NuGet metadata and `scripts/verify-packages.ps1` come from the Core subtree. The standalone build does not need an Office checkout.
 
@@ -26,7 +26,7 @@ From this repository's root, restore and build `TinadecCore.slnx` with `bun scri
 
 `bun scripts/dotnet.mjs pack TinadecCore.slnx -c Release --no-restore` writes packages and symbols to `artifacts/packages/`. CI uses native `dotnet` for restore, build, tests and pack, then runs `pwsh -NoProfile -File ./scripts/verify-packages.ps1 -PackageVersion <version> -SkipPack`. The verifier restores into an empty private cache, builds the consumer and checks its loopback health endpoint; a successful solution pack alone does not verify the consumer.
 
-Local results for this sync (Windows, SDK `11.0.100`):
+Local results from the code baseline sync (`1635b996` / `1ace1fd`, Windows, SDK `11.0.100`; `5ec2709b` / `e4a61d2` touched markdown docs only):
 
 | Check | Result |
 | --- | --- |
