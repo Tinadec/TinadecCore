@@ -19,6 +19,7 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
     private readonly INonceMaterialStore _nonceMaterials;
     private readonly TimeProvider _timeProvider;
     private readonly IOptions<AutoApproveOptions> _autoApproveOptions;
+    private readonly IToolApprovalPolicySource? _toolApprovalPolicy;
     private readonly ILifecycleManager? _lifecycle;
     private readonly IApprovalRules? _approvalRules;
 
@@ -30,7 +31,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         INonceMaterialStore? nonceMaterials = null,
         IOptions<AutoApproveOptions>? autoApproveOptions = null,
         ILifecycleManager? lifecycle = null,
-        IApprovalRules? approvalRules = null)
+        IApprovalRules? approvalRules = null,
+        IToolApprovalPolicySource? toolApprovalPolicy = null)
     {
         _dbFactory = dbFactory;
         _tenantAccessor = tenantAccessor;
@@ -40,7 +42,14 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         _autoApproveOptions = autoApproveOptions ?? Options.Create(new AutoApproveOptions());
         _lifecycle = lifecycle;
         _approvalRules = approvalRules;
+        _toolApprovalPolicy = toolApprovalPolicy;
     }
+
+    /// <summary>
+    /// The scope's runtime.toml policy when the host registered the runtime
+    /// document; the compiled options are only the embedding fallback.
+    /// </summary>
+    private ToolApprovalPolicy ApprovalPolicy => _toolApprovalPolicy?.Current ?? _autoApproveOptions.Value.ToPolicy();
 
     /// <summary>
     /// Captures the currently published policy versions for run admission.  The
@@ -159,38 +168,41 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         var rulesJson = CapabilityRuleMatcher.SerializeRules(rules);
         var rulesHash = CapabilityRuleMatcher.HashRules(rules);
 
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var bundle = await FindPolicyBundleAsync(db, command.PolicyBundleId, scope, cancellationToken).ConfigureAwait(false)
-            ?? throw new KeyNotFoundException("Policy bundle was not found.");
-        if (bundle.Status != "active") throw new InvalidOperationException("Only an active policy bundle can be published.");
-        var nextVersion = await db.PolicyVersions
-            .Where(x => x.PolicyBundleId == bundle.Id)
-            .MaxAsync(x => (int?)x.Version, cancellationToken).ConfigureAwait(false) is { } current
-            ? current + 1
-            : 1;
-        var version = new PolicyVersionRecord
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
         {
-            Id = Guid.NewGuid(),
-            TenantId = bundle.TenantId,
-            ScopeKind = bundle.ScopeKind,
-            ScopeId = bundle.ScopeId,
-            PolicyBundleId = bundle.Id,
-            Version = nextVersion,
-            RulesJson = rulesJson,
-            ContentHash = rulesHash,
-            Status = "published",
-            CreatedByPrincipalId = scope.PrincipalId,
-            CreatedAt = now
-        };
-        db.PolicyVersions.Add(version);
-        bundle.CurrentVersionId = version.Id;
-        bundle.Revision++;
-        bundle.UpdatedAt = now;
-        bundle.UpdatedByPrincipalId = scope.PrincipalId;
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return ToSnapshot(version);
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var bundle = await FindPolicyBundleAsync(db, command.PolicyBundleId, scope, ct).ConfigureAwait(false)
+                ?? throw new KeyNotFoundException("Policy bundle was not found.");
+            if (bundle.Status != "active") throw new InvalidOperationException("Only an active policy bundle can be published.");
+            var nextVersion = await db.PolicyVersions
+                .Where(x => x.PolicyBundleId == bundle.Id)
+                .MaxAsync(x => (int?)x.Version, ct).ConfigureAwait(false) is { } current
+                ? current + 1
+                : 1;
+            var version = new PolicyVersionRecord
+            {
+                Id = Guid.NewGuid(),
+                TenantId = bundle.TenantId,
+                ScopeKind = bundle.ScopeKind,
+                ScopeId = bundle.ScopeId,
+                PolicyBundleId = bundle.Id,
+                Version = nextVersion,
+                RulesJson = rulesJson,
+                ContentHash = rulesHash,
+                Status = "published",
+                CreatedByPrincipalId = scope.PrincipalId,
+                CreatedAt = now
+            };
+            db.PolicyVersions.Add(version);
+            bundle.CurrentVersionId = version.Id;
+            bundle.Revision++;
+            bundle.UpdatedAt = now;
+            bundle.UpdatedByPrincipalId = scope.PrincipalId;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            return ToSnapshot(version);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<CapabilityGrantSnapshot> GrantCapabilityAsync(
@@ -207,41 +219,44 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         var now = UtcNow;
         ValidateExpiry(now, command.ExpiresAt);
 
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-
-        CapabilityGrantRecord? parent = null;
-        if (command.ParentGrantId is { } parentGrantId)
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
         {
-            parent = await db.CapabilityGrants.SingleOrDefaultAsync(x =>
-                x.Id == parentGrantId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
-                cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("Parent capability grant is outside the current scope or does not exist.");
-            ValidateParentGrant(parent, command, claim, now);
-            var reserved = await ReserveGrantUsesAsync(db, parent.Id, command.MaxUses, now, cancellationToken).ConfigureAwait(false);
-            if (!reserved) throw new InvalidOperationException("Parent capability grant is expired, revoked, or exhausted.");
-        }
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        var grant = NewGrant(
-            scope,
-            command.SubjectPrincipalId,
-            command.SubjectAgentInstanceId,
-            claim,
-            command.RunId,
-            command.TaskId,
-            command.ParentGrantId,
-            sourceDelegationId: null,
-            transferable: command.Transferable && (parent?.Transferable ?? true),
-            command.MaxUses,
-            now,
-            command.ExpiresAt,
-            scope.PrincipalId,
-            issuedByAgentInstanceId: null,
-            command.Reason);
-        db.CapabilityGrants.Add(grant);
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return ToSnapshot(grant);
+            CapabilityGrantRecord? parent = null;
+            if (command.ParentGrantId is { } parentGrantId)
+            {
+                parent = await db.CapabilityGrants.SingleOrDefaultAsync(x =>
+                    x.Id == parentGrantId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+                    ct).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("Parent capability grant is outside the current scope or does not exist.");
+                ValidateParentGrant(parent, command, claim, now);
+                var reserved = await ReserveGrantUsesAsync(db, parent.Id, command.MaxUses, now, ct).ConfigureAwait(false);
+                if (!reserved) throw new InvalidOperationException("Parent capability grant is expired, revoked, or exhausted.");
+            }
+
+            var grant = NewGrant(
+                scope,
+                command.SubjectPrincipalId,
+                command.SubjectAgentInstanceId,
+                claim,
+                command.RunId,
+                command.TaskId,
+                command.ParentGrantId,
+                sourceDelegationId: null,
+                transferable: command.Transferable && (parent?.Transferable ?? true),
+                command.MaxUses,
+                now,
+                command.ExpiresAt,
+                scope.PrincipalId,
+                issuedByAgentInstanceId: null,
+                command.Reason);
+            db.CapabilityGrants.Add(grant);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            return ToSnapshot(grant);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ApprovalDelegationSnapshot> CreateApprovalDelegationAsync(
@@ -647,11 +662,9 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         }
         catch (DbUpdateConcurrencyException)
         {
-            // Another approver won the request revision race. The durable winner
-            // is the only authorization fact callers should observe; re-read it
-            // from a fresh context instead of exposing a transient 500 or issuing
-            // a second grant/lease.
-            return await ReadConcurrentDecisionAsync(command.PermissionRequestId, cancellationToken).ConfigureAwait(false);
+            // Another approver won the request revision race. Re-read the durable winner:
+            // an identical decision returns idempotently; an opposite decision fails with 409 Conflict.
+            return await ReadConcurrentDecisionAsync(command.PermissionRequestId, command.Approve, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -662,6 +675,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         ArgumentNullException.ThrowIfNull(command);
         var scope = _tenantAccessor.Current;
         var now = UtcNow;
+        var deciderDeviceId = NormalizeDeciderDeviceId(command.DecidedByDeviceId);
+        var deciderDeviceName = NormalizeDeciderDeviceName(command.DecidedByDeviceName, deciderDeviceId);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var request = await db.PermissionRequests.SingleOrDefaultAsync(x =>
@@ -672,6 +687,7 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         if (IsTerminalRequest(request.Status))
         {
             await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+            AssertTerminalDecisionCompatible(request.Status, command.Approve);
             return await LoadResolutionAsync(db, request, cancellationToken).ConfigureAwait(false);
         }
 
@@ -786,7 +802,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         {
             return await DenyRequestAsync(db, transaction, request, scope, claim, RunErrorTaxonomy.ApproverRejected,
                 Truncate(command.Reason, 4096, "The approver rejected the request."), command.ApproverAgentInstanceId,
-                command.ApprovalDelegationId, now, cancellationToken, boundaryResult.Hash).ConfigureAwait(false);
+                command.ApprovalDelegationId, now, cancellationToken, boundaryResult.Hash,
+                deciderDeviceId, deciderDeviceName).ConfigureAwait(false);
         }
 
         if (delegation is not null)
@@ -837,6 +854,13 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
             allowedDecision.DecidedByPrincipalId = Guid.Empty;
             allowedDecision.DecidedByAgentInstanceId = null;
         }
+        else
+        {
+            request.DecidedByDeviceId = deciderDeviceId;
+            request.DecidedByDeviceName = deciderDeviceName;
+            allowedDecision.DecidedByDeviceId = deciderDeviceId;
+            allowedDecision.DecidedByDeviceName = deciderDeviceName;
+        }
         db.AuthorizationDecisions.Add(allowedDecision);
         request.AuthorizationDecisionId = allowedDecision.Id;
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -876,16 +900,16 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         bool approveIntent,
         CancellationToken cancellationToken)
     {
-        var options = _autoApproveOptions.Value;
+        var policy = ApprovalPolicy;
         var toolId = ExtractToolId(request.Resource);
-        if (!AutoApprovePolicyRules.Engages(options, approveIntent, toolId, request.Risk))
+        if (!AutoApprovePolicyRules.Engages(policy, approveIntent, toolId, request.Risk))
             return (AutoPolicyOutcome.NotEngaged, toolId, 0);
         // Run-less requests share the null-run pool so a background flow cannot
         // farm unlimited grants by omitting the run id.
         var used = await db.AuthorizationDecisions.CountAsync(x =>
             x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
             && x.RunId == request.RunId && x.DecisionSource == "auto_policy", cancellationToken).ConfigureAwait(false);
-        var remaining = options.AutoApproveMaxPerRun - used;
+        var remaining = policy.MaxPerRun - used;
         return remaining > 0
             ? (AutoPolicyOutcome.Approved, toolId, remaining - 1)
             : (AutoPolicyOutcome.BudgetExhausted, toolId, 0);
@@ -902,6 +926,7 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
 
     private async Task<PermissionResolution> ReadConcurrentDecisionAsync(
         Guid permissionRequestId,
+        bool approve,
         CancellationToken cancellationToken)
     {
         var scope = _tenantAccessor.Current;
@@ -915,13 +940,119 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
                 x.Id == permissionRequestId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
                 cancellationToken).ConfigureAwait(false);
             if (request is not null && request.AuthorizationDecisionId is not null)
+            {
+                if (IsTerminalRequest(request.Status))
+                {
+                    AssertTerminalDecisionCompatible(request.Status, approve);
+                }
                 return await LoadResolutionAsync(db, request, cancellationToken).ConfigureAwait(false);
+            }
 
             if (attempt < 2)
                 await Task.Delay(TimeSpan.FromMilliseconds(10), cancellationToken).ConfigureAwait(false);
         }
 
         throw new DbUpdateConcurrencyException("The permission request changed concurrently and its final decision is not yet visible.");
+    }
+
+    public async Task<ApprovalDeviceAttributionSnapshot> RecordOrGetApprovalAttributionAsync(
+        Guid approvalId,
+        string decision,
+        string decidedByDeviceId,
+        string decidedByDeviceName,
+        DateTimeOffset decidedAt,
+        CancellationToken cancellationToken = default)
+    {
+        if (approvalId == Guid.Empty) throw new ArgumentException("approvalId is required.", nameof(approvalId));
+        var normalizedDecision = string.IsNullOrWhiteSpace(decision) ? "approved" : decision.Trim().ToLowerInvariant();
+        var deviceId = NormalizeDeciderDeviceId(decidedByDeviceId);
+        var deviceName = NormalizeDeciderDeviceName(decidedByDeviceName, deviceId);
+        var scope = _tenantAccessor.Current;
+
+        try
+        {
+            return await SqliteTransientRetry.WriteInTransactionAsync(async ct =>
+            {
+                await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+                var existing = await db.ApprovalDeviceAttributions.AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.ApprovalId == approvalId, ct)
+                    .ConfigureAwait(false);
+                if (existing is not null)
+                {
+                    return new ApprovalDeviceAttributionSnapshot(
+                        existing.ApprovalId,
+                        existing.Decision,
+                        existing.DecidedByDeviceId,
+                        existing.DecidedByDeviceName,
+                        existing.DecidedAt);
+                }
+
+                var created = new ApprovalDeviceAttributionRecord
+                {
+                    ApprovalId = approvalId,
+                    TenantId = scope.TenantId,
+                    WorkspaceId = scope.WorkspaceId,
+                    Decision = normalizedDecision,
+                    DecidedByDeviceId = deviceId,
+                    DecidedByDeviceName = deviceName,
+                    DecidedAt = decidedAt
+                };
+                db.ApprovalDeviceAttributions.Add(created);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                return new ApprovalDeviceAttributionSnapshot(
+                    created.ApprovalId,
+                    created.Decision,
+                    created.DecidedByDeviceId,
+                    created.DecidedByDeviceName,
+                    created.DecidedAt);
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateException)
+        {
+            await using var retryDb = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            var winner = await retryDb.ApprovalDeviceAttributions.AsNoTracking()
+                .SingleAsync(x => x.ApprovalId == approvalId, cancellationToken)
+                .ConfigureAwait(false);
+            return new ApprovalDeviceAttributionSnapshot(
+                winner.ApprovalId,
+                winner.Decision,
+                winner.DecidedByDeviceId,
+                winner.DecidedByDeviceName,
+                winner.DecidedAt);
+        }
+    }
+
+    public async Task<IReadOnlyDictionary<Guid, ApprovalDeviceAttributionSnapshot>> GetApprovalAttributionsAsync(
+        IReadOnlyCollection<Guid> approvalIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (approvalIds is null || approvalIds.Count == 0)
+        {
+            return new Dictionary<Guid, ApprovalDeviceAttributionSnapshot>();
+        }
+
+        var ids = approvalIds.Where(x => x != Guid.Empty).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return new Dictionary<Guid, ApprovalDeviceAttributionSnapshot>();
+        }
+
+        return await SqliteTransientRetry.ReadAsync(async ct =>
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var rows = await db.ApprovalDeviceAttributions.AsNoTracking()
+                .Where(x => ids.Contains(x.ApprovalId))
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+            return (IReadOnlyDictionary<Guid, ApprovalDeviceAttributionSnapshot>)rows.ToDictionary(
+                x => x.ApprovalId,
+                x => new ApprovalDeviceAttributionSnapshot(
+                    x.ApprovalId,
+                    x.Decision,
+                    x.DecidedByDeviceId,
+                    x.DecidedByDeviceName,
+                    x.DecidedAt));
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<LeaseConsumptionResult> TryConsumeLeaseAsync(
@@ -942,27 +1073,28 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         return request is null ? null : await LoadResolutionAsync(db, request, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<PermissionRequestSnapshot>> ListPermissionRequestsAsync(
+    public Task<IReadOnlyList<PermissionRequestSnapshot>> ListPermissionRequestsAsync(
         string? status = null,
         Guid? runId = null,
         Guid? taskId = null,
-        CancellationToken cancellationToken = default)
-    {
-        var scope = _tenantAccessor.Current;
-        var normalizedStatus = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var query = db.PermissionRequests.AsNoTracking().Where(x =>
-            x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId);
-        if (normalizedStatus is not null) query = query.Where(x => x.Status == normalizedStatus);
-        if (runId is not null) query = query.Where(x => x.RunId == runId);
-        if (taskId is not null) query = query.Where(x => x.TaskId == taskId);
-        // SQLite cannot translate DateTimeOffset ordering. Keep filtering
-        // server-side and apply the bounded deterministic order in memory.
-        var rows = await query.ToArrayAsync(cancellationToken).ConfigureAwait(false);
-        Array.Sort(rows, static (left, right) => right.CreatedAt.CompareTo(left.CreatedAt));
-        if (rows.Length > 200) rows = rows[..200];
-        return rows.Select(ToSnapshot).ToArray();
-    }
+        CancellationToken cancellationToken = default) =>
+        SqliteTransientRetry.ReadAsync(async token =>
+        {
+            var scope = _tenantAccessor.Current;
+            var normalizedStatus = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
+            await using var db = await _dbFactory.CreateDbContextAsync(token).ConfigureAwait(false);
+            var query = db.PermissionRequests.AsNoTracking().Where(x =>
+                x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId);
+            if (normalizedStatus is not null) query = query.Where(x => x.Status == normalizedStatus);
+            if (runId is not null) query = query.Where(x => x.RunId == runId);
+            if (taskId is not null) query = query.Where(x => x.TaskId == taskId);
+            // SQLite cannot translate DateTimeOffset ordering. Keep filtering
+            // server-side and apply the bounded deterministic order in memory.
+            var rows = await query.ToArrayAsync(token).ConfigureAwait(false);
+            Array.Sort(rows, static (left, right) => right.CreatedAt.CompareTo(left.CreatedAt));
+            if (rows.Length > 200) rows = rows[..200];
+            return (IReadOnlyList<PermissionRequestSnapshot>)rows.Select(ToSnapshot).ToArray();
+        }, cancellationToken);
 
     private async Task<LeaseConsumptionResult> ConsumeLeaseAsync(
         LeaseConsumptionCommand command,
@@ -987,172 +1119,179 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         var scope = _tenantAccessor.Current;
         var now = UtcNow;
         var nowUnix = now.ToUnixTimeMilliseconds();
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var priorReceipt = await db.LeaseConsumptions.AsNoTracking().SingleOrDefaultAsync(x =>
-            x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
-            && x.CapabilityLeaseId == command.CapabilityLeaseId && x.IdempotencyKey == idempotencyKey,
-            cancellationToken).ConfigureAwait(false);
-        if (priorReceipt is not null)
+        // One retried unit: the pre-read, the receipt CAS and the consumption all have to see the
+        // same snapshot, so the delegate rebuilds its context and re-reads instead of resuming from
+        // the values a failed attempt had already computed.
+        return await SqliteTransientRetry.WriteInTransactionAsync(async _ =>
         {
-            if (!FixedTimeEquals(priorReceipt.InputHash, inputHash))
-                throw new InvalidOperationException("Lease-consumption idempotency key was reused with different input.");
-            if (priorReceipt.AuthorizationDecisionId is not { } priorDecisionId)
-                throw new InvalidOperationException("A prior lease consumption is incomplete and cannot be replayed.");
-            var priorDecision = await db.AuthorizationDecisions.AsNoTracking().SingleAsync(x =>
-                x.Id == priorDecisionId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+            await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            var priorReceipt = await db.LeaseConsumptions.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
+                && x.CapabilityLeaseId == command.CapabilityLeaseId && x.IdempotencyKey == idempotencyKey,
                 cancellationToken).ConfigureAwait(false);
-            var priorLease = await db.CapabilityLeases.AsNoTracking().SingleOrDefaultAsync(x =>
+            if (priorReceipt is not null)
+            {
+                if (!FixedTimeEquals(priorReceipt.InputHash, inputHash))
+                    throw new InvalidOperationException("Lease-consumption idempotency key was reused with different input.");
+                if (priorReceipt.AuthorizationDecisionId is not { } priorDecisionId)
+                    throw new InvalidOperationException("A prior lease consumption is incomplete and cannot be replayed.");
+                var priorDecision = await db.AuthorizationDecisions.AsNoTracking().SingleAsync(x =>
+                    x.Id == priorDecisionId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+                    cancellationToken).ConfigureAwait(false);
+                var priorLease = await db.CapabilityLeases.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.Id == command.CapabilityLeaseId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+                    cancellationToken).ConfigureAwait(false);
+                return new LeaseConsumptionResult(priorDecision.Outcome == GovernanceOutcomes.Allowed,
+                    priorDecision.ReasonCode, priorLease is null ? null : ToSnapshot(priorLease), ToSnapshot(priorDecision));
+            }
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var receipt = new LeaseConsumptionRecord
+            {
+                Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId,
+                CapabilityLeaseId = command.CapabilityLeaseId, IdempotencyKey = idempotencyKey,
+                InputHash = inputHash, Status = "pending", CreatedAt = now, UpdatedAt = now
+            };
+            db.LeaseConsumptions.Add(receipt);
+            var lease = await db.CapabilityLeases.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.Id == command.CapabilityLeaseId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
                 cancellationToken).ConfigureAwait(false);
-            return new LeaseConsumptionResult(priorDecision.Outcome == GovernanceOutcomes.Allowed,
-                priorDecision.ReasonCode, priorLease is null ? null : ToSnapshot(priorLease), ToSnapshot(priorDecision));
-        }
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var receipt = new LeaseConsumptionRecord
-        {
-            Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId,
-            CapabilityLeaseId = command.CapabilityLeaseId, IdempotencyKey = idempotencyKey,
-            InputHash = inputHash, Status = "pending", CreatedAt = now, UpdatedAt = now
-        };
-        db.LeaseConsumptions.Add(receipt);
-        var lease = await db.CapabilityLeases.AsNoTracking().SingleOrDefaultAsync(x =>
-            x.Id == command.CapabilityLeaseId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
-            cancellationToken).ConfigureAwait(false);
-        PermissionRequestRecord? leaseRequest = null;
-        if (lease?.PermissionRequestId is { } permissionRequestId)
-        {
-            leaseRequest = await db.PermissionRequests.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.Id == permissionRequestId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
-                cancellationToken).ConfigureAwait(false);
-        }
-        var leaseFailure = ValidateLease(lease, command.SubjectPrincipalId, command.SubjectAgentInstanceId,
-            claim, command.RunId, command.TaskId, now);
-        if (leaseFailure is null && lease is not null)
-        {
-            var protectedNonce = await _nonceMaterials.GetAsync(lease.NonceSecretReference, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(protectedNonce))
+            PermissionRequestRecord? leaseRequest = null;
+            if (lease?.PermissionRequestId is { } permissionRequestId)
             {
-                await db.CapabilityLeases.Where(x => x.Id == lease.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId)
-                    .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, "revoked")
-                        .SetProperty(x => x.RevokedAt, now).SetProperty(x => x.RevokeReason, "nonce_material_unavailable"), cancellationToken).ConfigureAwait(false);
-                leaseFailure = ("lease_nonce_unavailable", "The protected lease nonce material is unavailable.");
+                leaseRequest = await db.PermissionRequests.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.Id == permissionRequestId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+                    cancellationToken).ConfigureAwait(false);
             }
-        }
-        if (leaseFailure is null && requireNonce)
-        {
-            leaseFailure = nonceHash is null
-                ? ("lease_nonce_required", "The capability lease nonce is required.")
-                : !FixedTimeEquals(lease!.NonceHash, nonceHash)
-                    ? ("lease_nonce_mismatch", "The lease nonce does not match.")
-                    : null;
-        }
+            var leaseFailure = ValidateLease(lease, command.SubjectPrincipalId, command.SubjectAgentInstanceId,
+                claim, command.RunId, command.TaskId, now);
+            if (leaseFailure is null && lease is not null)
+            {
+                var protectedNonce = await _nonceMaterials.GetAsync(lease.NonceSecretReference, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(protectedNonce))
+                {
+                    await db.CapabilityLeases.Where(x => x.Id == lease.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId)
+                        .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, "revoked")
+                            .SetProperty(x => x.RevokedAt, now).SetProperty(x => x.RevokeReason, "nonce_material_unavailable"), cancellationToken).ConfigureAwait(false);
+                    leaseFailure = ("lease_nonce_unavailable", "The protected lease nonce material is unavailable.");
+                }
+            }
+            if (leaseFailure is null && requireNonce)
+            {
+                leaseFailure = nonceHash is null
+                    ? ("lease_nonce_required", "The capability lease nonce is required.")
+                    : !FixedTimeEquals(lease!.NonceHash, nonceHash)
+                        ? ("lease_nonce_mismatch", "The lease nonce does not match.")
+                        : null;
+            }
 
-        if (leaseFailure is null)
-        {
-            var sourceGrant = await db.CapabilityGrants.AsNoTracking().SingleOrDefaultAsync(x =>
-                x.Id == lease!.CapabilityGrantId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
-                cancellationToken).ConfigureAwait(false);
-            if (sourceGrant is null || sourceGrant.Status == "revoked")
-                leaseFailure = ("source_grant_revoked", "The capability lease source grant was revoked or removed.");
-        }
+            if (leaseFailure is null)
+            {
+                var sourceGrant = await db.CapabilityGrants.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.Id == lease!.CapabilityGrantId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+                    cancellationToken).ConfigureAwait(false);
+                if (sourceGrant is null || sourceGrant.Status == "revoked")
+                    leaseFailure = ("source_grant_revoked", "The capability lease source grant was revoked or removed.");
+            }
 
-        if (leaseFailure is null)
-        {
-            // A lease is always issued for a permission request in the new
-            // governance path. Re-evaluate the exact persisted boundaries rather
-            // than loading the current policy set, otherwise publishing a policy
-            // after approval could retroactively change an admitted action.
-            var frozenBoundaries = leaseRequest is null
-                ? []
-                : CapabilityRuleMatcher.DeserializeBoundaries(leaseRequest.BoundariesJson);
-            var boundaryResult = EvaluateBoundaries(frozenBoundaries, claim);
-            if (leaseRequest is null)
-                boundaryResult = new BoundaryEvaluation(false, "permission_request_missing", "The capability lease has no persisted permission request boundary.", string.Empty);
-            if (!boundaryResult.Allowed) leaseFailure = (boundaryResult.ReasonCode, boundaryResult.Reason);
-        }
+            if (leaseFailure is null)
+            {
+                // A lease is always issued for a permission request in the new
+                // governance path. Re-evaluate the exact persisted boundaries rather
+                // than loading the current policy set, otherwise publishing a policy
+                // after approval could retroactively change an admitted action.
+                var frozenBoundaries = leaseRequest is null
+                    ? []
+                    : CapabilityRuleMatcher.DeserializeBoundaries(leaseRequest.BoundariesJson);
+                var boundaryResult = EvaluateBoundaries(frozenBoundaries, claim);
+                if (leaseRequest is null)
+                    boundaryResult = new BoundaryEvaluation(false, "permission_request_missing", "The capability lease has no persisted permission request boundary.", string.Empty);
+                if (!boundaryResult.Allowed) leaseFailure = (boundaryResult.ReasonCode, boundaryResult.Reason);
+            }
 
-        if (leaseFailure is not null)
-        {
-            var denied = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
-                GovernanceOutcomes.Denied, leaseFailure.Value.Code, leaseFailure.Value.Reason, "lease",
-                lease?.PolicySnapshotHash ?? string.Empty, command.RunId, command.TaskId,
-                capabilityLeaseId: lease?.Id, capabilityGrantId: lease?.CapabilityGrantId);
-            denied.IdempotencyKey = idempotencyKey;
-            denied.EvaluationInputHash = inputHash;
-            db.AuthorizationDecisions.Add(denied);
-            receipt.AuthorizationDecisionId = denied.Id;
+            if (leaseFailure is not null)
+            {
+                var denied = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
+                    GovernanceOutcomes.Denied, leaseFailure.Value.Code, leaseFailure.Value.Reason, "lease",
+                    lease?.PolicySnapshotHash ?? string.Empty, command.RunId, command.TaskId,
+                    capabilityLeaseId: lease?.Id, capabilityGrantId: lease?.CapabilityGrantId);
+                denied.IdempotencyKey = idempotencyKey;
+                denied.EvaluationInputHash = inputHash;
+                db.AuthorizationDecisions.Add(denied);
+                receipt.AuthorizationDecisionId = denied.Id;
+                receipt.Status = "completed";
+                receipt.UpdatedAt = now;
+                try
+                {
+                    await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (DbUpdateException ex) when (!SqliteTransientRetry.IsTransientWrite(ex))
+                {
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                    return await ReadLeaseConsumptionAsync(scope, command.CapabilityLeaseId, idempotencyKey, inputHash, cancellationToken).ConfigureAwait(false);
+                }
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new LeaseConsumptionResult(false, denied.ReasonCode, lease is null ? null : ToSnapshot(lease), ToSnapshot(denied));
+            }
+
+            var activeLease = lease!;
+            var affected = await db.CapabilityLeases
+                .Where(x => x.Id == activeLease.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
+                    && x.Status == "active" && x.StartsAtUnixMilliseconds <= nowUnix && x.ExpiresAtUnixMilliseconds > nowUnix
+                    && x.UseCount < x.MaxUses)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.UseCount, x => x.UseCount + 1)
+                    .SetProperty(x => x.Revision, x => x.Revision + 1)
+                    .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
+            if (affected != 1)
+            {
+                var raced = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
+                    GovernanceOutcomes.Denied, "lease_unavailable", "The capability lease was consumed or revoked concurrently.",
+                    "lease", activeLease.PolicySnapshotHash, command.RunId, command.TaskId,
+                    capabilityLeaseId: activeLease.Id, capabilityGrantId: activeLease.CapabilityGrantId);
+                raced.IdempotencyKey = idempotencyKey;
+                raced.EvaluationInputHash = inputHash;
+                db.AuthorizationDecisions.Add(raced);
+                receipt.AuthorizationDecisionId = raced.Id;
+                receipt.Status = "completed";
+                receipt.UpdatedAt = now;
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new LeaseConsumptionResult(false, raced.ReasonCode, ToSnapshot(activeLease), ToSnapshot(raced));
+            }
+
+            await db.CapabilityLeases
+                .Where(x => x.Id == activeLease.Id && x.UseCount >= x.MaxUses)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, "exhausted"), cancellationToken).ConfigureAwait(false);
+            var consumedLease = await db.CapabilityLeases.AsNoTracking().SingleAsync(x => x.Id == activeLease.Id, cancellationToken).ConfigureAwait(false);
+            var allowed = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
+                GovernanceOutcomes.Allowed, "lease_consumed", "The capability lease was consumed.", "lease",
+                consumedLease.PolicySnapshotHash, command.RunId, command.TaskId,
+                capabilityLeaseId: consumedLease.Id, capabilityGrantId: consumedLease.CapabilityGrantId);
+            allowed.IdempotencyKey = idempotencyKey;
+            allowed.EvaluationInputHash = inputHash;
+            db.AuthorizationDecisions.Add(allowed);
+            receipt.AuthorizationDecisionId = allowed.Id;
             receipt.Status = "completed";
             receipt.UpdatedAt = now;
             try
             {
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (DbUpdateException)
+            catch (DbUpdateException ex) when (!SqliteTransientRetry.IsTransientWrite(ex))
             {
                 await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-                return await ReadLeaseConsumptionAsync(scope, command.CapabilityLeaseId, idempotencyKey, cancellationToken).ConfigureAwait(false);
+                return await ReadLeaseConsumptionAsync(scope, command.CapabilityLeaseId, idempotencyKey, inputHash, cancellationToken).ConfigureAwait(false);
             }
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new LeaseConsumptionResult(false, denied.ReasonCode, lease is null ? null : ToSnapshot(lease), ToSnapshot(denied));
-        }
-
-        var activeLease = lease!;
-        var affected = await db.CapabilityLeases
-            .Where(x => x.Id == activeLease.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
-                && x.Status == "active" && x.StartsAtUnixMilliseconds <= nowUnix && x.ExpiresAtUnixMilliseconds > nowUnix
-                && x.UseCount < x.MaxUses)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.UseCount, x => x.UseCount + 1)
-                .SetProperty(x => x.Revision, x => x.Revision + 1)
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-        if (affected != 1)
-        {
-            var raced = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
-                GovernanceOutcomes.Denied, "lease_unavailable", "The capability lease was consumed or revoked concurrently.",
-                "lease", activeLease.PolicySnapshotHash, command.RunId, command.TaskId,
-                capabilityLeaseId: activeLease.Id, capabilityGrantId: activeLease.CapabilityGrantId);
-            raced.IdempotencyKey = idempotencyKey;
-            raced.EvaluationInputHash = inputHash;
-            db.AuthorizationDecisions.Add(raced);
-            receipt.AuthorizationDecisionId = raced.Id;
-            receipt.Status = "completed";
-            receipt.UpdatedAt = now;
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new LeaseConsumptionResult(false, raced.ReasonCode, ToSnapshot(activeLease), ToSnapshot(raced));
-        }
-
-        await db.CapabilityLeases
-            .Where(x => x.Id == activeLease.Id && x.UseCount >= x.MaxUses)
-            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, "exhausted"), cancellationToken).ConfigureAwait(false);
-        var consumedLease = await db.CapabilityLeases.AsNoTracking().SingleAsync(x => x.Id == activeLease.Id, cancellationToken).ConfigureAwait(false);
-        var allowed = NewDecision(scope, command.SubjectPrincipalId, command.SubjectAgentInstanceId, claim,
-            GovernanceOutcomes.Allowed, "lease_consumed", "The capability lease was consumed.", "lease",
-            consumedLease.PolicySnapshotHash, command.RunId, command.TaskId,
-            capabilityLeaseId: consumedLease.Id, capabilityGrantId: consumedLease.CapabilityGrantId);
-        allowed.IdempotencyKey = idempotencyKey;
-        allowed.EvaluationInputHash = inputHash;
-        db.AuthorizationDecisions.Add(allowed);
-        receipt.AuthorizationDecisionId = allowed.Id;
-        receipt.Status = "completed";
-        receipt.UpdatedAt = now;
-        try
-        {
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateException)
-        {
-            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            return await ReadLeaseConsumptionAsync(scope, command.CapabilityLeaseId, idempotencyKey, cancellationToken).ConfigureAwait(false);
-        }
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new LeaseConsumptionResult(true, allowed.ReasonCode, ToSnapshot(consumedLease), ToSnapshot(allowed));
+            return new LeaseConsumptionResult(true, allowed.ReasonCode, ToSnapshot(consumedLease), ToSnapshot(allowed));
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<LeaseConsumptionResult> ReadLeaseConsumptionAsync(
         TenantContext scope,
         Guid leaseId,
         string idempotencyKey,
+        string inputHash,
         CancellationToken cancellationToken)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -1161,6 +1300,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
             && x.CapabilityLeaseId == leaseId && x.IdempotencyKey == idempotencyKey,
             cancellationToken).ConfigureAwait(false)
             ?? throw new DbUpdateException("A concurrent lease consumption did not leave a durable receipt.");
+        if (!FixedTimeEquals(receipt.InputHash, inputHash))
+            throw new InvalidOperationException("Lease-consumption idempotency key was reused with different input.");
         if (receipt.AuthorizationDecisionId is not { } decisionId)
             throw new InvalidOperationException("A prior lease consumption is incomplete and cannot be replayed.");
         var decision = await db.AuthorizationDecisions.AsNoTracking().SingleAsync(x =>
@@ -1200,32 +1341,35 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         var normalizedReason = CapabilityRuleMatcher.Required(reason, nameof(reason), 4096);
         var scope = _tenantAccessor.Current;
         var now = UtcNow;
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var bundle = await db.PolicyBundles.SingleOrDefaultAsync(x =>
-            x.Id == policyBundleId && x.TenantId == scope.TenantId
-            && ((x.ScopeKind == "tenant" && x.ScopeId == scope.TenantId)
-                || (x.ScopeKind == "workspace" && x.ScopeId == scope.WorkspaceId)), cancellationToken)
-            .ConfigureAwait(false);
-        if (bundle is null || bundle.Status == "archived")
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
         {
-            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            return false;
-        }
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var bundle = await db.PolicyBundles.SingleOrDefaultAsync(x =>
+                x.Id == policyBundleId && x.TenantId == scope.TenantId
+                && ((x.ScopeKind == "tenant" && x.ScopeId == scope.TenantId)
+                    || (x.ScopeKind == "workspace" && x.ScopeId == scope.WorkspaceId)), ct)
+                .ConfigureAwait(false);
+            if (bundle is null || bundle.Status == "archived")
+            {
+                await transaction.RollbackAsync(ct).ConfigureAwait(false);
+                return false;
+            }
 
-        bundle.Status = "archived";
-        bundle.Revision++;
-        bundle.UpdatedAt = now;
-        bundle.UpdatedByPrincipalId = scope.PrincipalId;
-        bundle.ArchivedAt = now;
-        var currentVersion = await db.PolicyVersions.SingleOrDefaultAsync(x =>
-            x.Id == bundle.CurrentVersionId && x.TenantId == scope.TenantId, cancellationToken)
-            .ConfigureAwait(false);
-        if (currentVersion is not null) currentVersion.Status = "archived";
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        _ = normalizedReason; // The reason is accepted for audit/API compatibility; the bundle row has no reason column.
-        return true;
+            bundle.Status = "archived";
+            bundle.Revision++;
+            bundle.UpdatedAt = now;
+            bundle.UpdatedByPrincipalId = scope.PrincipalId;
+            bundle.ArchivedAt = now;
+            var currentVersion = await db.PolicyVersions.SingleOrDefaultAsync(x =>
+                x.Id == bundle.CurrentVersionId && x.TenantId == scope.TenantId, ct)
+                .ConfigureAwait(false);
+            if (currentVersion is not null) currentVersion.Status = "archived";
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            _ = normalizedReason; // The reason is accepted for audit/API compatibility; the bundle row has no reason column.
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private DateTimeOffset UtcNow => _timeProvider.GetUtcNow();
@@ -1433,9 +1577,10 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
             return "approval_rule_released";
         if (string.Equals(command.PermissionMode, "full-access", StringComparison.Ordinal))
             return "full_access_auto_grant";
+        var policy = ApprovalPolicy;
         if (string.Equals(command.PermissionMode, "auto-approve", StringComparison.Ordinal))
         {
-            return AutoApprovePolicyRules.Engages(_autoApproveOptions.Value, approveIntent: true, toolId, command.Risk)
+            return AutoApprovePolicyRules.Engages(policy, approveIntent: true, toolId, command.Risk)
                 ? "auto_policy_released"
                 : null;
         }
@@ -1448,14 +1593,14 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         if (ApprovalDelegationModes.IsDelegated(command.PermissionMode)
             && !string.Equals(command.Claim.Action, "read", StringComparison.OrdinalIgnoreCase))
         {
-            if (DelegatedApprovalRules.Delegable(_autoApproveOptions.Value, toolId, command.Risk))
+            if (DelegatedApprovalRules.Delegable(policy, toolId, command.Risk))
                 return "delegated_gate_release";
             // Shell (human-only by default) reaches the gates only when this run's session opted
             // it in; the gates re-verify against the run's own session, never the call's word.
             var optedIn = _approvalRules is not null
                 && command.RunId is { } optRunId
                 && await _approvalRules.IsDelegatedToolAsync(optRunId, toolId, cancellationToken).ConfigureAwait(false);
-            if (DelegatedApprovalRules.Delegable(_autoApproveOptions.Value, toolId, command.Risk, optedIn))
+            if (DelegatedApprovalRules.Delegable(policy, toolId, command.Risk, optedIn))
                 return "delegated_gate_release";
         }
 
@@ -1472,10 +1617,9 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         var askFamily = string.Equals(command.PermissionMode, "ask", StringComparison.Ordinal)
             || string.Equals(command.PermissionMode, "default", StringComparison.Ordinal)
             || ApprovalDelegationModes.IsDelegated(command.PermissionMode);
-        if (!askFamily || !_autoApproveOptions.Value.ReleaseReadOnlyInAskMode) return null;
+        if (!askFamily || !policy.ReleaseReadOnlyInAskMode) return null;
         if (!string.Equals(command.Claim.Action, "read", StringComparison.OrdinalIgnoreCase)) return null;
-        var options = _autoApproveOptions.Value;
-        if (string.IsNullOrWhiteSpace(toolId) || options.IsHumanOnlyTool(toolId)) return null;
+        if (string.IsNullOrWhiteSpace(toolId) || policy.IsHumanOnlyTool(toolId)) return null;
         return "read_only_auto_release";
     }
 
@@ -1647,6 +1791,38 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
     private static bool IsTerminalRequest(string status) => status is PermissionRequestStatuses.Granted
         or PermissionRequestStatuses.Denied or PermissionRequestStatuses.Expired or PermissionRequestStatuses.Cancelled;
 
+    private static void AssertTerminalDecisionCompatible(string status, bool approve)
+    {
+        if (status == PermissionRequestStatuses.Granted && approve) return;
+        if (status == PermissionRequestStatuses.Denied && !approve) return;
+        throw new InvalidOperationException($"Permission request has already been decided ({status}) and cannot accept a conflicting decision.");
+    }
+
+    private static string NormalizeDeciderDeviceId(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return "local";
+        return Truncate(deviceId, 128, "local");
+    }
+
+    private static string NormalizeDeciderDeviceName(string? deviceName, string deviceId)
+    {
+        if (!string.IsNullOrWhiteSpace(deviceName)) return Truncate(deviceName, 256, deviceId);
+        if (string.Equals(deviceId, "local", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var machine = Environment.MachineName?.Trim();
+                if (!string.IsNullOrWhiteSpace(machine)) return Truncate(machine, 256, "local");
+            }
+            catch
+            {
+                // Ignore host name resolution errors.
+            }
+            return "local";
+        }
+        return Truncate(deviceId, 256, "local");
+    }
+
     private async Task<PermissionResolution> DenyRequestAsync(
         GovernanceDbContext db,
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction,
@@ -1659,15 +1835,21 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         Guid? approvalDelegationId,
         DateTimeOffset now,
         CancellationToken cancellationToken,
-        string? policyHash = null)
+        string? policyHash = null,
+        string? decidedByDeviceId = null,
+        string? decidedByDeviceName = null)
     {
         request.Status = PermissionRequestStatuses.Denied;
         request.Revision++;
         request.UpdatedAt = now;
+        request.DecidedByDeviceId = decidedByDeviceId;
+        request.DecidedByDeviceName = decidedByDeviceName;
         var decision = NewDecision(scope, request.SubjectPrincipalId, request.SubjectAgentInstanceId, claim,
             GovernanceOutcomes.Denied, reasonCode, reason, approvalDelegationId is null ? "user" : "delegation",
             policyHash ?? request.PolicySnapshotHash, request.RunId, request.TaskId, request.Id,
             decidedByAgentInstanceId: decidedByAgentInstanceId, approvalDelegationId: approvalDelegationId);
+        decision.DecidedByDeviceId = decidedByDeviceId;
+        decision.DecidedByDeviceName = decidedByDeviceName;
         db.AuthorizationDecisions.Add(decision);
         request.AuthorizationDecisionId = decision.Id;
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -1753,14 +1935,18 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         string policyHash)
     {
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var leaseId = Guid.NewGuid();
         return (new CapabilityLeaseRecord
         {
-            Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId,
+            Id = leaseId, TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId,
             SubjectPrincipalId = grant.SubjectPrincipalId, SubjectAgentInstanceId = leaseSubjectAgentInstanceId,
             CapabilityGrantId = grant.Id, PermissionRequestId = permissionRequestId,
             Capability = claim.Capability, Action = claim.Action, Resource = claim.Resource,
             RunId = runId, TaskId = taskId, NonceHash = CapabilityRuleMatcher.HashNonce(nonce),
-            NonceSecretReference = $"lease_nonce_{scope.TenantId:N}_{Guid.NewGuid():N}", Nonce = nonce,
+            // The reference is derived from this lease's own id, never from a fresh Guid: the
+            // secret store overwrites the file for a repeated reference, so a stable name is what
+            // makes a retried transaction leave one file instead of an orphan per attempt.
+            NonceSecretReference = $"lease_nonce_{scope.TenantId:N}_{leaseId:N}", Nonce = nonce,
             PolicySnapshotHash = policyHash, Status = "active", MaxUses = maxUses, UseCount = 0, Revision = 1,
             StartsAt = now, ExpiresAt = expiresAt, StartsAtUnixMilliseconds = now.ToUnixTimeMilliseconds(),
             ExpiresAtUnixMilliseconds = expiresAt.ToUnixTimeMilliseconds(), CreatedAt = now, UpdatedAt = now
@@ -1900,7 +2086,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         record.Id, record.TenantId, record.WorkspaceId, record.SubjectPrincipalId, record.SubjectAgentInstanceId,
         record.ParentAgentInstanceId, ClaimOf(record), record.RunId, record.TaskId, record.Risk, record.ExpectedCost,
         record.Status, record.AuthorizationDecisionId, record.CapabilityGrantId, record.CapabilityLeaseId,
-        record.ExpiresAt, record.CreatedAt, record.UpdatedAt);
+        record.ExpiresAt, record.CreatedAt, record.UpdatedAt,
+        record.DecidedByDeviceId, record.DecidedByDeviceName);
 
     private static AuthorizationDecisionSnapshot ToSnapshot(AuthorizationDecisionRecord record) => new(
         record.Id, record.TenantId, record.WorkspaceId, record.SubjectPrincipalId, record.SubjectAgentInstanceId,
@@ -1908,7 +2095,8 @@ public sealed class GovernanceService : IAuthorizationService, IPolicyDecisionPo
         record.PermissionRequestId,
         record.CapabilityGrantId, record.CapabilityLeaseId, record.Outcome, record.ReasonCode, record.Reason,
         record.DecisionSource, record.PolicySnapshotHash, record.DecidedByPrincipalId,
-        record.DecidedByAgentInstanceId, record.CreatedAt);
+        record.DecidedByAgentInstanceId, record.CreatedAt,
+        record.DecidedByDeviceId, record.DecidedByDeviceName);
 
     private static CapabilityLeaseSnapshot ToSnapshot(CapabilityLeaseRecord record, string? nonce = null) => new(
         record.Id, record.TenantId, record.WorkspaceId, record.SubjectPrincipalId, record.SubjectAgentInstanceId,

@@ -22,17 +22,22 @@
     <Project Path="Governance/TinadecCore.Governance.csproj" />
     <Project Path="Tools/TinadecCore.Tools.csproj" />
     <Project Path="TinaChat/TinadecCore.TinaChat.csproj" />
+    <Project Path="Companion/TinadecCore.Companion.csproj" />
     <Project Path="AgentGraph/TinadecCore.AgentGraph.csproj" />
+    <Project Path="Exploration/TinadecCore.Exploration.csproj" />
+    <Project Path="Peers/TinadecCore.Peers.csproj" />
   </Folder>
   <Folder Name="/src/host/">
     <Project Path="Runtime/TinadecCore.Runtime.csproj" />
     <Project Path="AspNetCore/TinadecCore.AspNetCore.csproj" />
+    <Project Path="AcpServer/TinadecCore.AcpServer.csproj" />
     <Project Path="Api/TinadecCore.Api.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TinadecCore.Architecture.Tests/TinadecCore.Architecture.Tests.csproj" />
-    <Project Path="tests/TinadecCore.AgentFramework.Tests/TinadecCore.AgentFramework.Tests.csproj" />
+    <Project Path="tests/TinadecCore.Harness.Tests/TinadecCore.Harness.Tests.csproj" />
     <Project Path="tests/TinadecCore.Api.Tests/TinadecCore.Api.Tests.csproj" />
+    <Project Path="tests/TinadecCore.Context.Tests/TinadecCore.Context.Tests.csproj" />
     <Project Path="tests/TinadecCore.Governance.Tests/TinadecCore.Governance.Tests.csproj" />
   </Folder>
 </Solution>

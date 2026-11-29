@@ -12,7 +12,7 @@
 
 <p align="center">
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green">
-  <img alt=".NET" src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet">
+  <img alt=".NET" src="https://img.shields.io/badge/.NET-11-512BD4?logo=dotnet">
   <img alt="Storage" src="https://img.shields.io/badge/Storage-SQLite%20%2B%20PostgreSQL-336791">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2ea44f">
 </p>
@@ -25,7 +25,7 @@
 
 ---
 
-TinadecCore 是一个模块化的 .NET 10 运行时，负责智能体的编排、状态和工具派发。[TinadecOffice](https://github.com/Tinadec/TinadecOffice) 的每一项公共能力——双层编排（DmaEA）、持久化 run、权限与审批、工具提供者契约——都活在这里。Office 是界面；Core 是运行时。
+TinadecCore 提供独立的 .NET 11 智能体运行时 Tinadec Harness，负责智能体的编排、状态和工具派发。[TinadecOffice](https://github.com/Tinadec/TinadecOffice) 的每一项公共能力——双层编排（DmaEA）、持久化 run、权限与审批、工具提供者契约——都活在这里。Office 是界面；Core 是运行时。
 
 我们以 MIT 协议发布它，让你可以嵌入、修改、在它之上搭建自己的智能体系统，无需申请许可。
 
@@ -70,8 +70,8 @@ TinadecCore 是一个模块化的 .NET 10 运行时，负责智能体的编排�
 | `TinadecCore.AspNetCore` | 可挂载的 ASP.NET Core HTTP 层（`AddTinadecCoreHttp()` / `MapTinadecCore()`），任意宿主可嵌 |
 
 ```bash
-dotnet add package TinadecCore.Runtime
-dotnet add package TinadecCore.AspNetCore
+dotnet add package TinadecCore.Runtime --version 0.1.0-preview.1
+dotnet add package TinadecCore.AspNetCore --version 0.1.0-preview.1
 ```
 
 `TinadecCore/` 下其它模块同样 MIT，但属实现包：`TinadecCore.Runtime` 会从同一 feed 还原它们，它们在搜索中 unlist，且不是稳定 API。
@@ -79,11 +79,10 @@ dotnet add package TinadecCore.AspNetCore
 从源码构建与打包：
 
 ```powershell
-Remove-Item Env:Version -ErrorAction SilentlyContinue
-dotnet restore TinadecCore.slnx
-dotnet build TinadecCore.slnx --no-restore
-dotnet test TinadecCore.slnx --no-build
-dotnet pack TinadecCore.slnx -c Release --no-restore
+bun scripts/dotnet.mjs restore TinadecCore.slnx
+bun scripts/dotnet.mjs build TinadecCore.slnx --no-restore
+bun scripts/dotnet.mjs test TinadecCore.slnx --no-build
+bun scripts/dotnet.mjs pack TinadecCore.slnx -c Release --no-restore
 ```
 
 发布流程、包边界与独立 API 部署见[打包与独立部署指南](docs/tinadec-core-packaging.zh-CN.md)。
@@ -91,7 +90,7 @@ dotnet pack TinadecCore.slnx -c Release --no-restore
 ## 这个仓库为什么存在
 
 - **MIT 开源是经过考虑的。** 你可以把 TinadecCore 嵌进商业产品、内部平台、或另一个开源项目——无附加条件，Core 上无 copyleft。建在它之上的产品各有自己的许可证（见 [TinadecOffice 的许可证表](https://github.com/Tinadec/TinadecOffice#license)）。
-- **TinadecOffice 不养私有 Core 分支。** Office 团队把这个仓库当作上游：Office 对 Core 的每一处改动，都会**以 PR 的形式**回流到这里，公开评审。世界上只有一份 Core，就在这个仓库。
+- **唯一权威源。** 修改集中在 `TinadecOffice/TinadecCore/`；独立 TinadecCore 仓库镜像该目录，用于分发。
 - **你的项目也可以做同样的事。** 你用起来之后迟早要改它——新的工具授权器、新的存储后端、某条编排规则。Fork 它、改到合手，当你的修改对别人也有用时，**以 PR 的形式送回这个仓库**。Core 保持产品中立、可移植；属于你自己产品的那部分，留在你的仓库里。
 - **这个回路本身才是产品。** Office 反哺 Core，外部用户反哺 Core，Core 再把长好的框架还给所有人。仓库存在，就是为了这个回路。
 

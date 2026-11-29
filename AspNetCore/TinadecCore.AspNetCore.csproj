@@ -1,15 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>TinadecCore.AspNetCore</RootNamespace>
     <Description>Mountable ASP.NET Core HTTP layer for TinadecCore: AddTinadecCoreHttp(), UseTinadecCoreExceptionHandler() and MapTinadecCore().</Description>
     <IsPackable>true</IsPackable>
     <PackageId>TinadecCore.AspNetCore</PackageId>
-    <PackageTags>tinadec;agent;aspnetcore;http;dmaea;maf</PackageTags>
+    <PackageTags>$(PackageTags);aspnetcore;http</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1573;CS1591</NoWarn>
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
   </PropertyGroup>
 
   <ItemGroup>
@@ -19,6 +20,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Runtime\TinadecCore.Runtime.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="TinadecCore.Api.Tests" />
   </ItemGroup>
 
   <ItemGroup>

@@ -63,7 +63,7 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
         var root = doc.RootElement;
 
         // snake_case: runtime, ownership_model
-        Assert.True(root.TryGetProperty("runtime", out _));
+        Assert.Equal("tinadec-core-0.1.0", root.GetProperty("runtime").GetString());
         Assert.True(root.TryGetProperty("ownership_model", out _));
 
         // tool_registry
@@ -75,21 +75,20 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
         Assert.True(root.TryGetProperty("agent_layers", out var agentLayers));
         Assert.Equal(2, agentLayers.GetArrayLength());
 
-        // framework (incremental field)
-        Assert.True(root.TryGetProperty("framework", out var framework));
-        Assert.True(framework.TryGetProperty("name", out var fwName));
-        Assert.Equal("Microsoft Agent Framework", fwName.GetString());
-        Assert.True(framework.TryGetProperty("version", out var fwVersion));
-        Assert.Equal("1.18.0", fwVersion.GetString());
-        Assert.True(framework.TryGetProperty("primitives", out var primitives));
-        Assert.True(primitives.GetArrayLength() > 0);
+        var engine = root.GetProperty("engine");
+        Assert.Equal("Tinadec Harness", engine.GetProperty("name").GetString());
+        Assert.Equal("0.1.0", engine.GetProperty("version").GetString());
+        Assert.NotEmpty(engine.GetProperty("primitives").EnumerateArray());
 
         // modules include the explicit Governance policy-decision module.
         Assert.True(root.TryGetProperty("modules", out var modules));
-        Assert.Equal(15, modules.GetArrayLength());
+        // One registrar per Core module; the peers module (Wave 1 peer foundation) took this to 18.
+        Assert.Equal(18, modules.GetArrayLength());
         Assert.Contains(modules.EnumerateArray(), module => module.GetProperty("module_id").GetString() == "tina_chat");
         Assert.Contains(modules.EnumerateArray(), module => module.GetProperty("module_id").GetString() == "governance");
         Assert.Contains(modules.EnumerateArray(), module => module.GetProperty("module_id").GetString() == "agent_graph");
+        Assert.Contains(modules.EnumerateArray(), module => module.GetProperty("module_id").GetString() == "companion");
+        Assert.Contains(modules.EnumerateArray(), module => module.GetProperty("module_id").GetString() == "peers");
 
         // design_notes
         Assert.True(root.TryGetProperty("design_notes", out _));
@@ -114,7 +113,7 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
             Assert.True(mod.TryGetProperty("dependencies", out _));
             Assert.True(mod.TryGetProperty("capabilities", out _));
             Assert.True(mod.TryGetProperty("language", out _));
-            Assert.True(mod.TryGetProperty("maf_primitives", out _));
+            Assert.Equal(JsonValueKind.Array, mod.GetProperty("harness_primitives").ValueKind);
             Assert.True(mod.TryGetProperty("registration_status", out _));
         }
     }
@@ -170,7 +169,7 @@ public sealed class ApiEndpointTests : IClassFixture<ApiEndpointFactory>
         await using var manifestStream = await manifestResponse.Content.ReadAsStreamAsync();
         using var manifestDoc = await JsonDocument.ParseAsync(manifestStream);
         var modules = manifestDoc.RootElement.GetProperty("modules").EnumerateArray().ToList();
-        Assert.Equal(15, modules.Count);
+        Assert.Equal(18, modules.Count);
         Assert.All(modules, m =>
         {
             Assert.True(m.TryGetProperty("registration_status", out var state));

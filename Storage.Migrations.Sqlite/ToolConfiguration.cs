@@ -18,3 +18,4 @@ public sealed class ToolConfiguration : Migration
         """);
     protected override void Down(MigrationBuilder m) { }
 }
+

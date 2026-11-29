@@ -20,6 +20,7 @@ public sealed class LifecycleModuleRegistrar : IModuleRegistrar
         builder.Services.AddSingleton<StorageDiagnostics>();
         builder.Services.AddSingleton<StorageLifecycleService>();
         builder.Services.AddSingleton<IWorkspaceSnapshotProvider, GitWorkspaceSnapshotProvider>();
+        builder.Services.AddSingleton<IWorkspaceSnapshotProvider, FileWorkspaceSnapshotProvider>();
         builder.Services.AddSingleton<IWorkspaceSnapshotProvider, FileSystemWorkspaceSnapshotProvider>();
         builder.Services.AddSingleton<IWorkspaceSnapshotService, WorkspaceSnapshotService>();
         builder.Services.AddSingleton<IStorageMigrationParticipant>(sp => sp.GetRequiredService<StorageLifecycleService>());
@@ -39,7 +40,7 @@ public sealed class LifecycleModuleRegistrar : IModuleRegistrar
             Dependencies = ["abstractions", "strategies"],
             Capabilities = ["run_management", "task_state", "agent_state", "tool_state", "approval_state", "audit_events"],
             Language = "C#",
-            MafPrimitives = ["session", "checkpoint"],
+            HarnessPrimitives = ["session", "checkpoint"],
             RegistrationStatus = ModuleRegistrationStatus.Registered
         });
     }
@@ -48,14 +49,26 @@ public sealed class LifecycleModuleRegistrar : IModuleRegistrar
 /// <summary>
 /// In-memory lifecycle manager for skeleton state.
 /// Core owns run/task/agent/tool/approval state and audit events.
-/// MAF session/checkpoint is execution runtime state only.
 /// </summary>
-internal sealed class LifecycleManager : ILifecycleManager
+internal sealed class LifecycleManager : ILifecycleManager, IRunStreamPublicationSource
 {
     private readonly IServiceProvider _services;
     private readonly ConcurrentDictionary<string, RunState> _fallbackRuns = new();
 
     public LifecycleManager(IServiceProvider services) => _services = services;
+
+    public IDisposable SubscribeRunStream(Action<Guid, DurableRunStreamChunk> listener)
+    {
+        ArgumentNullException.ThrowIfNull(listener);
+        var storage = TryStorage();
+        return storage is null ? NoopDisposable.Instance : storage.SubscribeRunStream(listener);
+    }
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        public static readonly NoopDisposable Instance = new();
+        public void Dispose() { }
+    }
 
     public async Task<string> StartRunAsync(
         string sessionId,

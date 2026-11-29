@@ -1,12 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>TinadecCore.Abstractions</RootNamespace>
-    <Description>Ports and module-registration abstractions for embedding TinadecCore. Does not expose MAF types.</Description>
+    <Description>Ports and module-registration abstractions for embedding TinadecCore.</Description>
     <IsPackable>true</IsPackable>
     <PackageId>TinadecCore.Abstractions</PackageId>
-    <PackageTags>tinadec;agent;abstractions;dmaea;ports</PackageTags>
+    <PackageTags>$(PackageTags);abstractions;ports</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1573;CS1591</NoWarn>
@@ -18,8 +18,6 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.AI.Abstractions" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
   </ItemGroup>
 
 </Project>

@@ -101,9 +101,14 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
         Guid? stableSessionId = null,
         string viewMode = "flat",
         string? permissionMode = null,
-        SpaceRunOptions? spaceOptions = null)
+        SpaceRunOptions? spaceOptions = null,
+        string? origin = null,
+        Guid? boardTaskId = null)
     {
         if (viewMode is not ("flat" or "space")) throw new ArgumentException("view_mode must be flat or space.", nameof(viewMode));
+        var normalizedOrigin = string.IsNullOrWhiteSpace(origin) ? null : origin.Trim();
+        if (normalizedOrigin is { Length: > 64 }) throw new ArgumentException("origin must be at most 64 characters.", nameof(origin));
+        if (boardTaskId == Guid.Empty) throw new ArgumentException("board_task_id must not be empty.", nameof(boardTaskId));
         ValidateSessionSettings(viewMode, permissionMode, spaceOptions);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         var scope = _tenantContext.Current;
@@ -127,7 +132,13 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
             ModeVersionId = modeVersionId,
             ViewMode = viewMode,
             PermissionMode = permissionMode ?? "default",
-            SpaceOptionsJson = viewMode == "space" ? JsonSerializer.Serialize(spaceOptions ?? new SpaceRunOptions(), JsonOptions) : null,
+            Origin = normalizedOrigin,
+            BoardTaskId = boardTaskId,
+            SpaceOptionsJson = spaceOptions is not null
+                ? JsonSerializer.Serialize(SpaceRunOptions.Normalize(spaceOptions), JsonOptions)
+                : viewMode == "space"
+                    ? JsonSerializer.Serialize(new SpaceRunOptions(), JsonOptions)
+                    : null,
             MeetingModelOverrideProviderInstanceId = meetingModelOverride?.ProviderInstanceId,
             MeetingModelOverrideModel = meetingModelOverride?.Model,
             ConversationNodeKey = conversationNodeKey,
@@ -153,6 +164,7 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
             if (existing.TenantId != scope.TenantId || existing.WorkspaceId != scope.WorkspaceId
                 || existing.ProjectId != projectId || existing.ModeVersionId != modeVersionId
                 || (existing.ViewMode ?? "flat") != viewMode
+                || existing.Origin != normalizedOrigin || existing.BoardTaskId != boardTaskId
                 || existing.ConversationNodeKey != conversationNodeKey || existing.ConversationTemplateSlug != conversationTemplateSlug
                 || existing.LifecycleStatus != LifecycleStatuses.Active)
                 throw new InvalidOperationException("The stable session identifier is already bound to different inputs.");
@@ -199,7 +211,8 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
         SpaceRunOptions? spaceOptions = null,
         bool clearMeetingModelOverride = false,
         string? title = null,
-        long? expectedSettingsRevision = null)
+        long? expectedSettingsRevision = null,
+        bool clearSpaceOptions = false)
     {
         var gate = SessionLocks.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -228,7 +241,16 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
                 session.MeetingModelOverrideModel = null;
             }
             if (permissionMode is not null) session.PermissionMode = permissionMode;
-            if (spaceOptions is not null) session.SpaceOptionsJson = JsonSerializer.Serialize(spaceOptions, JsonOptions);
+            if (spaceOptions is not null)
+            {
+                session.SpaceOptionsJson = JsonSerializer.Serialize(SpaceRunOptions.Normalize(spaceOptions), JsonOptions);
+            }
+            else if (clearSpaceOptions)
+            {
+                session.SpaceOptionsJson = session.ViewMode == "space"
+                    ? JsonSerializer.Serialize(new SpaceRunOptions(), JsonOptions)
+                    : null;
+            }
             if (!string.IsNullOrWhiteSpace(title)) session.Title = title.Trim();
             if (previous == (session.ModeVersionId, session.MeetingModelOverrideProviderInstanceId, session.MeetingModelOverrideModel,
                 session.PermissionMode, session.SpaceOptionsJson, session.Title)) return session;
@@ -241,21 +263,56 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
         finally { gate.Release(); }
     }
 
-    public static SpaceRunOptions? ReadSpaceOptions(SessionRecord session) => session.ViewMode != "space" ? null
-        : session.SpaceOptionsJson is null ? new SpaceRunOptions()
-        : JsonSerializer.Deserialize<SpaceRunOptions>(session.SpaceOptionsJson, JsonOptions) ?? new SpaceRunOptions();
+    public static SpaceRunOptions? ReadSpaceOptions(SessionRecord session)
+    {
+        if (session.SpaceOptionsJson is null)
+            return session.ViewMode == "space" ? new SpaceRunOptions() : null;
+        using var document = JsonDocument.Parse(session.SpaceOptionsJson);
+        return document.RootElement.ValueKind == JsonValueKind.Object
+            ? SpaceRunOptionsJson.Parse(document.RootElement, rejectUnknownFields: false)
+            : new SpaceRunOptions();
+    }
 
     public static void ValidateSessionSettings(string viewMode, string? permissionMode, SpaceRunOptions? spaceOptions)
     {
+        _ = viewMode;
         if (permissionMode is not null && permissionMode is not ("default" or "ask" or "deny" or "auto-approve" or "full-access"
             or ApprovalDelegationModes.Conversation or ApprovalDelegationModes.Reviewer or ApprovalDelegationModes.Both))
             throw new ArgumentException("permission_mode is not a supported permission policy.");
-        if (spaceOptions is not null && viewMode != "space")
-            throw new ArgumentException("space_options are only available in spatial sessions.");
         if (spaceOptions?.WorkflowModeVersionId == Guid.Empty)
             throw new ArgumentException("workflow_mode_version_id must reference a published workflow mode.");
         if (spaceOptions?.WorkflowModeVersionId is not null && !spaceOptions.MultiAgent)
             throw new ArgumentException("A workflow requires multi_agent to be enabled.");
+        if (spaceOptions?.ContextStrategy is { } rawStrategy)
+        {
+            var normalizedStrategy = rawStrategy.Trim().ToLowerInvariant();
+            if (normalizedStrategy is not ("direct" or "managed" or "deep_curator"))
+                throw new ArgumentException("context_strategy must be direct, managed, or deep_curator.");
+        }
+        if (spaceOptions?.ContextAdvanced is { } advanced)
+        {
+            if (advanced.RecallFidelity is { } rawRecall)
+            {
+                var normalizedRecall = rawRecall.Trim().ToLowerInvariant();
+                if (normalizedRecall is not ("summary_only" or "balanced" or "verbatim_first"))
+                    throw new ArgumentException("context_advanced.recall_fidelity must be summary_only, balanced, or verbatim_first.");
+            }
+            if (advanced.CompactionTriggerRatio is { } ratio
+                && (double.IsNaN(ratio) || double.IsInfinity(ratio) || ratio is < 0.40 or > 0.95))
+            {
+                throw new ArgumentException("context_advanced.compaction_trigger_ratio must be between 0.40 and 0.95.");
+            }
+            if (advanced.RecentMessageLimit is { } messageLimit && messageLimit is < 4 or > 200)
+                throw new ArgumentException("context_advanced.recent_message_limit must be between 4 and 200.");
+            if (advanced.CoreMarkdownMaxTokens is { } maxTokens && maxTokens is < 256 or > 8000)
+                throw new ArgumentException("context_advanced.core_markdown_max_tokens must be between 256 and 8000.");
+            if (advanced.EvolutionMode is { } rawEvolution)
+            {
+                var normalizedEvolution = rawEvolution.Trim().ToLowerInvariant();
+                if (normalizedEvolution is not ("auto_evolve" or "candidate_only"))
+                    throw new ArgumentException("context_advanced.evolution_mode must be auto_evolve or candidate_only.");
+            }
+        }
     }
 
     /// <summary>
@@ -739,7 +796,8 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
                     kind = patchKind,
                     base_revision = request.BaseRevision,
                     summary = request.Summary,
-                    content = request.Content
+                    content = request.Content,
+                    covers_through_sequence = request.CoversThroughSequence
                 },
                 cancellationToken).ConfigureAwait(false);
             await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -1065,6 +1123,13 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
         var content = root.TryGetProperty("content", out var contentNode) && contentNode.ValueKind == JsonValueKind.String
             ? contentNode.GetString() ?? string.Empty
             : string.Empty;
+        // A patch written before the watermark existed has no such property: it keeps the
+        // old "summary beside the full history" behaviour.
+        var coversThrough = root.TryGetProperty("covers_through_sequence", out var coversNode)
+            && coversNode.ValueKind == JsonValueKind.Number
+            && coversNode.TryGetInt64(out var coveredSequence)
+            ? coveredSequence
+            : (long?)null;
         return new ConversationContextPatch(
             row.Id,
             row.SessionId,
@@ -1075,7 +1140,8 @@ public sealed class ProjectSessionStore : ISessionLocator, IWorkspaceRootResolve
             kind,
             summary,
             content,
-            row.CreatedAt);
+            row.CreatedAt,
+            coversThrough);
     }
 
     private async Task<ContentReference> StoreContextDocumentAsync(

@@ -1,8 +1,17 @@
 using Microsoft.Extensions.Options;
+using TinadecCore.AcpServer;
 using TinadecCore.AspNetCore;
+using TinadecCore.AspNetCore.Auth;
+using TinadecCore.AspNetCore.Endpoints;
 using TinadecCore.Persistence;
 using TinadecCore.Runtime;
 using TinadecCore.Abstractions.Ports;
+
+if (AcpCliOptions.ContainsAcpFlag(args))
+{
+    Environment.ExitCode = await AcpHostRunner.RunFromCliAsync(args);
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 var scopesEnabled = builder.Configuration.GetValue<bool?>("TinadecStorage:Enabled") ?? !builder.Environment.IsEnvironment("Testing");
@@ -16,8 +25,12 @@ if (userScope is not null) builder.Services.AddSingleton<IScopeStorageLocations>
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Logging.AddDebug();
+if (string.IsNullOrWhiteSpace(builder.Configuration["Logging:LogLevel:Microsoft.AspNetCore"]))
+    builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+if (string.IsNullOrWhiteSpace(builder.Configuration["Logging:LogLevel:Microsoft.EntityFrameworkCore"]))
+    builder.Logging.AddFilter("Microsoft.EntityFrameworkCore", LogLevel.Warning);
 if (userScope is not null) builder.Logging.AddProvider(new ScopeDiagnosticLoggerProvider(userScope));
-if (builder.Configuration.GetValue<bool>("Logging:EventLog:Enabled"))
+if (OperatingSystem.IsWindows() && builder.Configuration.GetValue<bool>("Logging:EventLog:Enabled"))
 {
     builder.Logging.AddEventLog();
 }
@@ -29,6 +42,7 @@ builder.Services.AddTinadecPersistence(builder.Configuration, builder.Environmen
 if (scopesEnabled) builder.Services.AddHostedService<StorageHostShutdownService>();
 builder.Services.AddTinadecCore();
 builder.Services.AddTinadecCoreHttp();
+builder.Services.AddTinadecOidc(builder.Configuration);
 if (scopesEnabled)
 {
     builder.Services.AddTinadecConfigurationFiles();
@@ -46,6 +60,10 @@ if (scopesEnabled) _ = app.Services.GetRequiredService<UserStorageHostLease>();
 // RFC 9457 + snake_case ProblemDetails with trace_id/code extension.
 app.UseTinadecCoreExceptionHandler();
 app.UseStatusCodePages();
+app.UseWebSockets(new WebSocketOptions
+{
+    KeepAliveInterval = TimeSpan.FromSeconds(30)
+});
 if (scopesEnabled) app.UseTinadecStorageScopes();
 
 // Core-internal OpenAPI is the source of truth; Gateway generates its own external OpenAPI.

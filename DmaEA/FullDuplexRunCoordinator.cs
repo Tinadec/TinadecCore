@@ -42,7 +42,9 @@ public sealed record FullDuplexInvocation(
     Guid? ParentTaskId = null,
     string RunKind = "root",
     SpaceRunOptions? SpaceOptions = null,
-    bool SessionSettingsCaptured = false);
+    bool SessionSettingsCaptured = false,
+    string? InterfaceLocale = null,
+    IReadOnlyList<string>? PeerWriteScope = null);
 
 public sealed record RunSubmission(
     Guid RunId,
@@ -79,9 +81,11 @@ public sealed class RunAdmissionException : InvalidOperationException
     public string Code { get; }
 }
 
-internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
+internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator, IDisposable
 {
     private static readonly TimeSpan FollowPollInterval = TimeSpan.FromMilliseconds(150);
+    private static readonly TimeSpan FollowDeferredTerminalInterval = TimeSpan.FromMilliseconds(25);
+    private static readonly TimeSpan LiveStateCheckInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
 
     private readonly IConversationStore _conversations;
@@ -96,6 +100,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
     // Live frames published by the engine after each durable append. Optional: without it the
     // coordinator simply replays storage, which is what it always did and is always correct.
     private readonly RunStreamProjection? _projection;
+    private readonly IDisposable? _runStreamSubscription;
 
     public FullDuplexRunCoordinator(
         IConversationStore conversations,
@@ -119,6 +124,20 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         _storageGuard = storageGuard;
         _storageLocations = storageLocations;
         _projection = projection;
+        if (_projection is not null && _lifecycle is IRunStreamPublicationSource source)
+        {
+            _runStreamSubscription = source.SubscribeRunStream(OnDurableRunStreamCommitted);
+        }
+    }
+
+    public void Dispose() => _runStreamSubscription?.Dispose();
+
+    private void OnDurableRunStreamCommitted(Guid runId, DurableRunStreamChunk chunk)
+    {
+        if (_projection is null) return;
+        _projection.Publish(ToStreamChunk(chunk));
+        if (chunk.Kind is "done" or "error")
+            _projection.Seal(runId);
     }
 
     public async Task<RunSubmission> SubmitAsync(FullDuplexInvocation invocation, CancellationToken cancellationToken = default)
@@ -202,6 +221,8 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         }
 
         var configuration = await ResolveConfigurationAsync(invocation, cancellationToken).ConfigureAwait(false);
+        if (invocation.PeerWriteScope is { Count: > 0 } writeScope)
+            configuration = configuration with { PeerWriteScope = writeScope };
         if (chatInput is not null)
             configuration = configuration with { TinaChatInput = new TinaChatInputBinding(
                 chatInput.Execution.Id, chatInput.Execution.ParticipantId, chatInput.Execution.IntentId) };
@@ -597,74 +618,88 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
 
         var cursor = afterSequence;
         var lastEmitAt = DateTimeOffset.UtcNow;
-        // True while the reader is fed from the live projection. It starts live when the run has
-        // a buffer covering the cursor, and the durable replay below is the only way back: replay
-        // is always correct, only slower, so any doubt resolves to replay.
+        var lastStateCheckAt = DateTimeOffset.MinValue;
         var live = false;
+        _projection?.Track(runId);
 
         while (!cancellationToken.IsCancellationRequested)
         {
-            // Ask to be fed live. Tracking is idempotent and registers this run even before the
-            // engine has published anything, so a follower that attaches at admission is already
-            // subscribed when the first token is produced instead of discovering it one poll
-            // later. Covers then decides whether the buffer actually has the frame we need.
-            if (_projection is not null)
-            {
-                _projection.Track(runId);
-                live = _projection.Covers(runId, cursor);
-            }
+            var batch = live ? _projection!.Since(runId, cursor) : [];
+            if (!live || batch.Count == 0 || batch.Where((frame, index) => frame.Seq != cursor + index + 1).Any())
+                batch = await ReplayAsync();
 
-            // One batch from whichever source can answer, so both paths share the emit rules.
-            var batch = live ? _projection!.Since(runId, cursor) : await ReplayAsync();
-
-            // Replay caught up and the run is now producing live frames: switch sources at once
-            // rather than spending another poll interval on storage before noticing.
-            if (!live && _projection?.HasFramesPast(runId, cursor) == true)
-            {
-                live = true;
-                batch = _projection.Since(runId, cursor);
-            }
-
-            var emitted = false;
+            var deferredTerminal = false;
             foreach (var chunk in batch)
             {
+                if (turnId.HasValue && chunk.TurnId != turnId)
+                {
+                    cursor = chunk.Seq;
+                    continue;
+                }
                 // The durable tail is written before CompleteRunAsync so a crashed owner can
                 // finish its claim. Do not publish success while the run still says reviewing;
                 // keeping the cursor before this frame lets the committed status be seen first.
-                if (chunk.Kind == "done" && chunk.FinishReason == "completed"
-                    && (await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false)).Status != RunStatus.Completed)
-                    break;
+                if (chunk.Kind == "done" && chunk.FinishReason == "completed")
+                {
+                    lastStateCheckAt = DateTimeOffset.UtcNow;
+                    if ((await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false)).Status != RunStatus.Completed)
+                    {
+                        deferredTerminal = true;
+                        break;
+                    }
+                }
                 cursor = Math.Max(cursor, chunk.Seq);
                 lastEmitAt = DateTimeOffset.UtcNow;
-                emitted = true;
                 yield return chunk;
                 if (chunk.Kind is "done" or "error") yield break;
             }
 
-            var state = await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false);
-            if (IsTerminal(state.Status))
+            var now = DateTimeOffset.UtcNow;
+            var shouldCheckState = !live
+                || batch.Count == 0
+                || deferredTerminal
+                || (_projection?.IsSealed(runId) ?? false)
+                || (now - lastStateCheckAt) >= LiveStateCheckInterval;
+
+            if (shouldCheckState)
             {
-                // The run finished and nothing more will be appended. A terminal frame is written
-                // by the same path that ends the run, so a reader that saw done/error already
-                // returned; reaching here means the run ended without one — a failure before the
-                // answer, or a run finished elsewhere. Report the durable state instead of the old
-                // behaviour of forging a "done" after retrying a repair helper, which showed the
-                // client a success the stream never carried.
-                yield return state.Status switch
+                lastStateCheckAt = now;
+                var state = await _lifecycle.GetRunStateAsync(runId.ToString(), cancellationToken).ConfigureAwait(false);
+                if (IsTerminal(state.Status))
                 {
-                    RunStatus.Cancelled => new RunStreamChunk(
-                        runId, turnId ?? Guid.Empty, null, cursor, "done",
-                        FinishReason: "cancelled", OccurredAt: DateTimeOffset.UtcNow),
-                    RunStatus.Failed => new RunStreamChunk(
-                        runId, turnId ?? Guid.Empty, null, cursor, "error",
-                        ErrorCategory: state.TerminalErrorCategory ?? RunErrorTaxonomy.Runtime,
-                        SafeErrorMessage: state.Summary ?? "The run failed before producing a final response.",
-                        OccurredAt: DateTimeOffset.UtcNow),
-                    _ => new RunStreamChunk(
-                        runId, turnId ?? Guid.Empty, null, cursor, "done",
-                        FinishReason: "completed", OccurredAt: DateTimeOffset.UtcNow)
-                };
-                yield break;
+                    // Drain storage once more after observing terminal state so a durable "done" frame
+                    // deferred at line 635 (before CompleteRunAsync committed) is delivered with its
+                    // full MessageId and Usage rather than replaced by a synthetic fallback frame.
+                    foreach (var tail in await ReplayAsync())
+                    {
+                        cursor = Math.Max(cursor, tail.Seq);
+                        if (turnId.HasValue && tail.TurnId != turnId) continue;
+                        yield return tail;
+                        if (tail.Kind is "done" or "error") yield break;
+                    }
+
+                    // The run finished and nothing more will be appended. A terminal frame is written
+                    // by the same path that ends the run, so a reader that saw done/error already
+                    // returned; reaching here means the run ended without one — a failure before the
+                    // answer, or a run finished elsewhere. Report the durable state instead of the old
+                    // behaviour of forging a "done" after retrying a repair helper, which showed the
+                    // client a success the stream never carried.
+                    yield return state.Status switch
+                    {
+                        RunStatus.Cancelled => new RunStreamChunk(
+                            runId, turnId ?? Guid.Empty, null, cursor, "done",
+                            FinishReason: "cancelled", OccurredAt: DateTimeOffset.UtcNow),
+                        RunStatus.Failed => new RunStreamChunk(
+                            runId, turnId ?? Guid.Empty, null, cursor, "error",
+                            ErrorCategory: state.TerminalErrorCategory ?? RunErrorTaxonomy.Runtime,
+                            SafeErrorMessage: state.Summary ?? "The run failed before producing a final response.",
+                            OccurredAt: DateTimeOffset.UtcNow),
+                        _ => new RunStreamChunk(
+                            runId, turnId ?? Guid.Empty, null, cursor, "done",
+                            FinishReason: "completed", OccurredAt: DateTimeOffset.UtcNow)
+                    };
+                    yield break;
+                }
             }
 
             if (DateTimeOffset.UtcNow - lastEmitAt >= HeartbeatInterval)
@@ -676,14 +711,17 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
                     OccurredAt: DateTimeOffset.UtcNow);
             }
 
-            if (live)
+            live = _projection?.Covers(runId, cursor) == true;
+            if (deferredTerminal)
+                await Task.Delay(FollowDeferredTerminalInterval, cancellationToken).ConfigureAwait(false);
+            else if (live)
                 await _projection!.WaitForFramesAsync(runId, cursor, cancellationToken).ConfigureAwait(false);
             else
                 await Task.Delay(FollowPollInterval, cancellationToken).ConfigureAwait(false);
         }
 
         async Task<IReadOnlyList<RunStreamChunk>> ReplayAsync() =>
-            (await _lifecycle.ReplayRunStreamAsync(runId.ToString(), turnId, cursor, cancellationToken).ConfigureAwait(false))
+            (await _lifecycle.ReplayRunStreamAsync(runId.ToString(), null, cursor, cancellationToken).ConfigureAwait(false))
                 .Select(ToStreamChunk).ToArray();
     }
 
@@ -857,7 +895,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
                 ?? throw new RunAdmissionException("frozen_configuration_missing", "The admitted run has no frozen configuration.");
             var frozen = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(stored.Content, FrozenRunConfigurationV1.JsonOptions)
                 ?? throw new RunAdmissionException("frozen_configuration_missing", "The admitted run configuration could not be read.");
-            if (frozen.SpaceOptions != spaceOptions
+            if (SpaceRunOptions.Normalize(frozen.SpaceOptions) != SpaceRunOptions.Normalize(spaceOptions)
                 || !string.Equals(frozen.PermissionMode, AgentRuntimeConfigurationResolver.NormalizePermissionMode(invocation.PermissionMode), StringComparison.Ordinal))
                 throw new RunAdmissionException("IDEMPOTENCY_KEY_REUSE", "The client message id was already used with different spatial settings.");
             return;
@@ -879,7 +917,7 @@ internal sealed class FullDuplexRunCoordinator : IFullDuplexRunCoordinator
         string.Equals(configuration.PermissionMode, run.PermissionMode, StringComparison.OrdinalIgnoreCase)
         && string.Equals(configuration.RuntimeProfileId, run.RuntimeProfileId, StringComparison.OrdinalIgnoreCase);
 
-    private static RunStreamChunk ToStreamChunk(DurableRunStreamChunk chunk)
+    internal static RunStreamChunk ToStreamChunk(DurableRunStreamChunk chunk)
     {
         object? usage = null;
         if (!string.IsNullOrWhiteSpace(chunk.UsageJson))

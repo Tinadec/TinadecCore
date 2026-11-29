@@ -11,7 +11,7 @@ namespace TinadecCore.Runtime;
 /// <summary>
 /// Resolves authorization facts from the admitted run and its immutable snapshots.
 /// This adapter intentionally lives in Runtime: Governance remains independent of
-/// lifecycle, agent configuration, and MAF/DmaEA implementation details.
+/// lifecycle, agent configuration, and DmaEA implementation details.
 /// </summary>
 internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextResolver
 {
@@ -94,6 +94,23 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
         // a body without the workspace section (projectless) simply omits it.
         var workspaceRoot = ReadFrozenWorkspaceRoot(frozen.Content);
         var toolContext = ToolInvocationScopeResolver.ReadFrozenToolContext(frozen.Content, instance.AgentDefinitionId);
+        if (claim.Action == "mutate")
+        {
+            using var document = JsonDocument.Parse(frozen.Content);
+            if (document.RootElement.TryGetProperty("peerWriteScope", out var prefixes))
+            {
+                var target = ToolResourcePathRegistry.TryReadResourceClaimPath(request.ResourceClaim);
+                if (target is not null && toolContext is not null && (toolContext.WorkspaceRoots.Count > 1 || toolContext.WorkspaceFiles.Count > 0))
+                {
+                    var primary = toolContext.PrimaryRootId + "/";
+                    target = target.StartsWith(primary, StringComparison.Ordinal) ? target[primary.Length..] : null;
+                }
+                var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                if (!ToolResourcePathRegistry.IsSingleFileWrite(claim.Resource) || target is null || !prefixes.EnumerateArray().Any(entry =>
+                    entry.GetString() is { } prefix && (target.Equals(prefix, comparison) || target.StartsWith(prefix + "/", comparison))))
+                    return [DenyBoundary("peer_write_scope", claim)];
+            }
+        }
         var (resourceRules, resourceDenyReason, resourceUpgradeReason) = await ResourceRulesAsync(
             instance, claim, request.ResourceClaim, workspaceRoot, toolContext, cancellationToken).ConfigureAwait(false);
 
@@ -232,8 +249,8 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
     /// When the call carries a resource claim, the concrete workspace target must
     /// additionally fall inside a matching prefix — the WS-8 prefix enforcement.
     /// An instance with no grants holds no workspace authorization — fail closed.
-    /// Core-reserved virtual tools (create_workspace) are the projectless
-    /// bootstrap channel and are exempt: the approval gate authorizes them.
+    /// Core-reserved virtual tools (create_workspace, spec_propose, tinadec_*) do not require
+    /// workspace path grants: tool allowlists and per-mode tool_settings still gate them.
     /// </summary>
     private async Task<(IReadOnlyList<CapabilityRule> Rules, string? DenyReason, string? UpgradeReason)> ResourceRulesAsync(
         AgentInstanceRecord instance,
@@ -336,12 +353,16 @@ internal sealed class CoreAuthorizationContextResolver : IAuthorizationContextRe
 
     private static bool IsCoreReservedClaim(string resource) =>
         resource.StartsWith("tool://", StringComparison.OrdinalIgnoreCase)
-        && (CoreVirtualToolPolicy.IsCreateWorkspace(resource[7..]) || CoreVirtualToolPolicy.IsSpecPropose(resource[7..]));
+        && (CoreVirtualToolPolicy.IsCreateWorkspace(resource[7..])
+            || CoreVirtualToolPolicy.IsSpecPropose(resource[7..])
+            || CoreVirtualToolPolicy.IsTinadecConfig(resource[7..]));
+
+    private static readonly JsonSerializerOptions WebJsonOptions = new(JsonSerializerDefaults.Web);
 
     private static bool IsSpatialSpecReview(string content, AgentInstanceRecord instance, CapabilityClaim claim)
     {
         if (claim.Resource != "tool://" + CoreVirtualToolPolicy.SpecProposeToolId) return false;
-        var frozen = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(content, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var frozen = JsonSerializer.Deserialize<FrozenRunConfigurationV1>(content, WebJsonOptions);
         return frozen?.SpaceOptions is { SpecEnabled: true } && frozen.Graph is { } graph
             && frozen.OperationAgents.Any(agent => agent.Id == graph.ConversationTemplateSlug
                 && agent.AgentVersionId == instance.AgentVersionId

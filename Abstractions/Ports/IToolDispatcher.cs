@@ -23,6 +23,20 @@ public interface IToolProvider
     /// <summary>Returns the provider manifest for a running (or freshly started) workspace.</summary>
     Task<ToolManifestDto> GetManifestAsync(string workspaceRoot, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Dispatches a control call to the Tools process that already owns this run, rather than
+    /// resolving a process from the request's context hash. Terminal stdin and kill must reach
+    /// the process that created the session; a context recomputed on the control path can hash
+    /// differently and land on a process that has never heard of it. Providers that own no
+    /// processes keep the ordinary resolution.
+    /// </summary>
+    Task<ToolWireResponseDto> CallForRunAsync(
+        string runId,
+        string workspaceRoot,
+        ToolWireRequestDto request,
+        CancellationToken cancellationToken = default)
+        => CallAsync(workspaceRoot, request, null, cancellationToken);
+
     /// <summary>Stops provider resources. In-flight calls fail with a structured process_exit result.</summary>
     Task ShutdownAsync(CancellationToken cancellationToken = default);
 }
@@ -175,7 +189,8 @@ public sealed record ToolInvocationScope(
     IReadOnlyList<string>? DispatchTargets = null,
     string? ExecutionRootOverride = null,
     SpaceRunOptions? SpaceOptions = null,
-    ToolExecutionContextDto? ToolExecutionContext = null)
+    ToolExecutionContextDto? ToolExecutionContext = null,
+    ModeRuntimePolicyDto? RuntimePolicy = null)
 {
     /// <summary>The root actually handed to the provider after worktree/environment binding.</summary>
     public string ExecutionRoot => string.IsNullOrWhiteSpace(ExecutionRootOverride) ? WorkspaceRoot : ExecutionRootOverride;
@@ -231,6 +246,17 @@ public interface IToolExecutionCoordinator
 {
     Task<ToolExecutionPreparation> PrepareAsync(ToolExecutionPrepareRequest request, CancellationToken cancellationToken = default);
     Task<ToolExecutionSnapshot?> FindAsync(Guid executionId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lists a run's tool executions newest first, optionally narrowed to one task or one agent
+    /// instance. The caller's tenant/workspace scope always applies; the bound is clamped.
+    /// </summary>
+    Task<IReadOnlyList<ToolExecutionSnapshot>> ListForRunAsync(
+        Guid runId,
+        Guid? taskId = null,
+        Guid? agentInstanceId = null,
+        int limit = 50,
+        CancellationToken cancellationToken = default);
     /// <param name="allowStaleRunningReset">
     /// True when the caller has established that this process cannot hold the
     /// in-flight call a <c>running</c> row refers to (host restart). A stale
@@ -247,8 +273,8 @@ public interface IToolExecutionCoordinator
     /// reports no embedded outcome. The dispatch status stays
     /// <c>completed</c>; this is an audit-honesty flag, not a control-flow one.
     /// </param>
-    Task<ToolExecutionSnapshot> CompleteAsync(Guid executionId, string resultJson, bool? toolSuccess = null, CancellationToken cancellationToken = default);
-    Task<ToolExecutionSnapshot> FailAsync(Guid executionId, string status, string errorCategory, string safeMessage, CancellationToken cancellationToken = default);
+    Task<ToolExecutionSnapshot> CompleteAsync(Guid executionId, string resultJson, bool? toolSuccess = null, CancellationToken cancellationToken = default, ToolOutcomeAttribution? attribution = null);
+    Task<ToolExecutionSnapshot> FailAsync(Guid executionId, string status, string errorCategory, string safeMessage, CancellationToken cancellationToken = default, ToolOutcomeAttribution? attribution = null);
     Task<ToolExecutionSnapshot> BindAuthorizationAsync(
         Guid executionId,
         Guid? permissionRequestId,
@@ -337,6 +363,26 @@ public sealed record ToolExecutionPrepareRequest(
 /// <param name="Source">Why the approval was minted: pre_authorized or full_access_auto_mint.</param>
 public sealed record PreAuthorizationMintResult(ToolExecutionSnapshot Snapshot, string Source);
 
+/// <summary>
+/// B5 attribution of a terminal tool execution: <c>ok</c> when the call ran and reported success,
+/// <c>blocked</c> when policy or an approval refused it, <c>error</c> when it ran and failed.
+/// <see cref="Retryable"/> answers whether repeating the same call is useful; a blocked call is
+/// never retryable. <see cref="PolicyRef"/> names the decision that blocked it and
+/// <see cref="AgentGuidance"/> is the sentence the worker model should be told instead of guessing.
+/// </summary>
+public sealed record ToolOutcomeAttribution(
+    string Outcome,
+    bool? Retryable = null,
+    string? PolicyRef = null,
+    string? AgentGuidance = null);
+
+public static class ToolOutcomes
+{
+    public const string Ok = "ok";
+    public const string Blocked = "blocked";
+    public const string Error = "error";
+}
+
 public sealed record ToolExecutionSnapshot(
     Guid Id,
     Guid TenantId,
@@ -370,9 +416,14 @@ public sealed record ToolExecutionSnapshot(
     string? WorkspaceSnapshotHash = null,
     string? LaneKey = null,
     // Embedded outcome flag for tools whose result payload carries its own
-    // success field (e.g. `shell` reported a non-zero exit). Null when the
+    // success field (e.g. shell reported a non-zero exit). Null when the
     // tool reports no embedded outcome. Independent of Status.
-    bool? ToolSuccess = null);
+    bool? ToolSuccess = null,
+    // B5: ok, blocked or error; null for rows written before attribution existed.
+    string? Outcome = null,
+    bool? Retryable = null,
+    string? PolicyRef = null,
+    string? AgentGuidance = null);
 
 /// <summary>
 /// Result of durably admitting one logical tool call. Replaying the same

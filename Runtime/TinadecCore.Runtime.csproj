@@ -1,17 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
-    <InternalsVisibleTo Include="TinadecCore.AgentFramework.Tests" />
+    <InternalsVisibleTo Include="TinadecCore.Harness.Tests" />
     <InternalsVisibleTo Include="TinadecCore.Api.Tests" />
   </ItemGroup>
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>TinadecCore.Runtime</RootNamespace>
-    <Description>Full TinadecCore composition root: durable agent runs, governance, tools, storage and model routing. Register with AddTinadecCore().</Description>
+    <Description>Tinadec Harness composition root: durable agent runs, governance, tools, storage and model routing. Register with AddTinadecCore().</Description>
     <IsPackable>true</IsPackable>
     <PackageId>TinadecCore.Runtime</PackageId>
-    <PackageTags>tinadec;agent;runtime;dmaea;maf;orchestration</PackageTags>
+    <PackageTags>$(PackageTags);runtime;orchestration</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1573;CS1591</NoWarn>
@@ -35,7 +35,10 @@
     <ProjectReference Include="..\Governance\TinadecCore.Governance.csproj" />
     <ProjectReference Include="..\Tools\TinadecCore.Tools.csproj" />
     <ProjectReference Include="..\TinaChat\TinadecCore.TinaChat.csproj" />
+    <ProjectReference Include="..\Companion\TinadecCore.Companion.csproj" />
     <ProjectReference Include="..\AgentGraph\TinadecCore.AgentGraph.csproj" />
+    <ProjectReference Include="..\Exploration\TinadecCore.Exploration.csproj" />
+    <ProjectReference Include="..\Peers\TinadecCore.Peers.csproj" />
     <ProjectReference Include="..\Storage.Migrations.Sqlite\TinadecCore.Storage.Migrations.Sqlite.csproj" />
     <ProjectReference Include="..\Storage.Migrations.PostgreSql\TinadecCore.Storage.Migrations.PostgreSql.csproj" />
   </ItemGroup>

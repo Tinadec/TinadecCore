@@ -246,11 +246,20 @@ public sealed class ToolManifestSnapshotResolver : IToolManifestSnapshotResolver
         : CoreVirtualToolPolicy.IsTaskDispatch(toolId) ? CoreTaskDispatchTool.ManifestEntry()
         : CoreVirtualToolPolicy.IsTaskWait(toolId) ? CoreTaskWaitTool.ManifestEntry()
         : CoreVirtualToolPolicy.IsPlanUpdate(toolId) ? CoreTaskPlanTool.ManifestEntry()
+        : CoreVirtualToolPolicy.IsPlanRead(toolId) ? CoreSessionPlanTools.ReadManifestEntry()
         : CoreVirtualToolPolicy.IsSpecPropose(toolId) ? CoreSpecProposalTool.ManifestEntry()
         : CoreVirtualToolPolicy.IsCorrectionTrace(toolId) ? CoreCorrectionTraceTool.ManifestEntry()
         : CoreVirtualToolPolicy.IsReadAttachment(toolId) ? CoreAttachmentReadTool.ManifestEntry()
+        : CoreVirtualToolPolicy.IsRecallHistory(toolId) ? CoreRecallHistoryTool.ManifestEntry()
+        : CoreVirtualToolPolicy.IsLoadSkill(toolId) ? CoreSkillLoadTool.ManifestEntry()
+        : CoreVirtualToolPolicy.IsTinadecConfig(toolId) ? CoreTinadecConfigTools.ManifestEntry(toolId)
         : TinaChatVirtualTools.ManifestEntry(toolId)
+        ?? TeamVirtualTools.ManifestEntry(toolId)
         ?? OrganizationVirtualTools.ManifestEntry(toolId)
+        ?? ExplorationVirtualTools.ManifestEntry(toolId)
+        ?? PlanLedgerVirtualTools.ManifestEntry(toolId)
+        ?? RunTraceVirtualTools.ManifestEntry(toolId)
+        ?? RunDossierVirtualTools.ManifestEntry(toolId)
         ?? throw new InvalidOperationException($"Core-owned virtual tool '{toolId}' has no manifest entry.");
 
     private static FrozenToolManifestEntry ToFrozen(ToolManifestEntryDto tool) => new(

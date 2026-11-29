@@ -26,6 +26,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
     private readonly INonceMaterialStore _nonceMaterials;
     private readonly ILifecycleManager? _lifecycle;
     private readonly IToolApprovalAutoPolicy? _autoPolicy;
+    private readonly IToolApprovalPolicySource? _approvalPolicy;
     private readonly TimeSpan _decisionWindow;
     private readonly TimeSpan _executionWindow;
 
@@ -37,7 +38,8 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         INonceMaterialStore? nonceMaterials = null,
         ILifecycleManager? lifecycle = null,
         IOptions<TinadecApprovalOptions>? approvalOptions = null,
-        IToolApprovalAutoPolicy? autoPolicy = null)
+        IToolApprovalAutoPolicy? autoPolicy = null,
+        IToolApprovalPolicySource? approvalPolicy = null)
     {
         _factory = factory;
         _tenant = tenant;
@@ -46,6 +48,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         _nonceMaterials = nonceMaterials ?? new InMemoryNonceMaterialStore();
         _lifecycle = lifecycle;
         _autoPolicy = autoPolicy;
+        _approvalPolicy = approvalPolicy;
         var options = approvalOptions?.Value ?? new TinadecApprovalOptions();
         _decisionWindow = TimeSpan.FromMinutes(Math.Clamp(options.DecisionWindowMinutes, 1, 1440));
         _executionWindow = TimeSpan.FromMinutes(Math.Clamp(options.ExecutionWindowMinutes, 1, 1440));
@@ -185,6 +188,31 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         return row is null ? null : await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<ToolExecutionSnapshot>> ListForRunAsync(
+        Guid runId,
+        Guid? taskId = null,
+        Guid? agentInstanceId = null,
+        int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        var scope = _tenant.Current;
+        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var query = db.ToolExecutions.AsNoTracking()
+            .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.RunId == runId);
+        if (taskId is { } task) query = query.Where(x => x.TaskId == task);
+        if (agentInstanceId is { } agent) query = query.Where(x => x.AgentInstanceId == agent);
+        // SQLite cannot ORDER BY a DateTimeOffset column, so newest-first is
+        // selected in memory after the run-scoped fetch.
+        var rows = (await query.ToListAsync(cancellationToken).ConfigureAwait(false))
+            .OrderByDescending(x => x.CreatedAt)
+            .Take(Math.Clamp(limit, 1, 200))
+            .ToList();
+        var snapshots = new List<ToolExecutionSnapshot>(rows.Count);
+        foreach (var row in rows)
+            snapshots.Add(await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false));
+        return snapshots;
+    }
+
     public async Task<ToolExecutionSnapshot> BindAuthorizationAsync(
         Guid executionId,
         Guid? permissionRequestId,
@@ -240,63 +268,73 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
     public async Task<ToolExecutionSnapshot> EnsureApprovalAsync(Guid executionId, CancellationToken cancellationToken = default)
     {
         var scope = _tenant.Current;
-        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var row = await db.ToolExecutions.SingleOrDefaultAsync(x => x.Id == executionId
-            && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false)
-            ?? throw new KeyNotFoundException("Tool execution was not found.");
-        if (!row.RequiresApproval || row.ApprovalId is not null)
-        {
-            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            return await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false);
-        }
-        row.ApprovalId = Guid.NewGuid();
-        row.Status = "awaiting_approval";
-        row.UpdatedAt = DateTimeOffset.UtcNow;
-        // The deferred mint reaches this path with only the execution row in hand.
-        // Its frozen evidence digest is what lets the approval name the command or
-        // path instead of the bare tool id plus an agent GUID.
-        var hasEvidence = ApprovalEvidenceProjector.TryDecode(row.ArgumentsDigest, out var executionEvidence);
-        var approval = new ApprovalRequestRecord
-        {
-            Id = row.ApprovalId.Value,
-            TenantId = row.TenantId,
-            WorkspaceId = row.WorkspaceId,
-            ProjectId = row.ProjectId,
-            SessionId = row.SessionId,
-            RunId = row.RunId,
-            TaskId = row.TaskId,
-            AgentInstanceId = row.AgentInstanceId,
-            ExecutionId = row.Id,
-            Kind = "tool",
-            ToolId = row.ToolId,
-            Risk = row.Risk,
-            RequestHash = row.ParametersHash,
-            ParametersReference = row.ParametersReference,
-            ArgumentsDigest = row.ArgumentsDigest,
-            Summary = Truncate(hasEvidence
-                ? executionEvidence.Summary
-                : $"Tool '{row.ToolId}' requested by agent {row.AgentInstanceId}.", 4096),
-            Status = "pending",
-            ExpiresAt = row.UpdatedAt.Add(_decisionWindow),
-            RequestedByPrincipalId = scope.PrincipalId,
-            CreatedAt = row.UpdatedAt,
-            UpdatedAt = row.UpdatedAt
-        };
-        await PrepareApprovalNonceAsync(approval, cancellationToken).ConfigureAwait(false);
-        db.ApprovalRequests.Add(approval);
+        // Hoisted out of the retried delegate: the nonce reference is derived from this id, and the
+        // secret store overwrites the file for a repeated reference. A retry that minted a new id
+        // would leave one orphan secret file per attempt.
+        var approvalId = Guid.NewGuid();
         try
         {
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false);
+            return await SqliteTransientRetry.WriteInTransactionAsync(async ct =>
+            {
+                await using var db = await _factory.CreateDbContextAsync(ct).ConfigureAwait(false);
+                await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                var row = await db.ToolExecutions.SingleOrDefaultAsync(x => x.Id == executionId
+                    && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, ct).ConfigureAwait(false)
+                    ?? throw new KeyNotFoundException("Tool execution was not found.");
+                if (!row.RequiresApproval || row.ApprovalId is not null)
+                {
+                    await transaction.RollbackAsync(ct).ConfigureAwait(false);
+                    return await ToSnapshotAsync(row, ct).ConfigureAwait(false);
+                }
+                row.ApprovalId = approvalId;
+                row.Status = "awaiting_approval";
+                row.UpdatedAt = DateTimeOffset.UtcNow;
+                // The deferred mint reaches this path with only the execution row in hand.
+                // Its frozen evidence digest is what lets the approval name the command or
+                // path instead of the bare tool id plus an agent GUID.
+                var hasEvidence = ApprovalEvidenceProjector.TryDecode(row.ArgumentsDigest, out var executionEvidence);
+                var approval = new ApprovalRequestRecord
+                {
+                    Id = approvalId,
+                    TenantId = row.TenantId,
+                    WorkspaceId = row.WorkspaceId,
+                    ProjectId = row.ProjectId,
+                    SessionId = row.SessionId,
+                    RunId = row.RunId,
+                    TaskId = row.TaskId,
+                    AgentInstanceId = row.AgentInstanceId,
+                    ExecutionId = row.Id,
+                    Kind = "tool",
+                    ToolId = row.ToolId,
+                    Risk = row.Risk,
+                    RequestHash = row.ParametersHash,
+                    ParametersReference = row.ParametersReference,
+                    ArgumentsDigest = row.ArgumentsDigest,
+                    Summary = Truncate(hasEvidence
+                        ? executionEvidence.Summary
+                        : $"Tool '{row.ToolId}' requested by agent {row.AgentInstanceId}.", 4096),
+                    Status = "pending",
+                    ExpiresAt = row.UpdatedAt.Add(_decisionWindow),
+                    RequestedByPrincipalId = scope.PrincipalId,
+                    CreatedAt = row.UpdatedAt,
+                    UpdatedAt = row.UpdatedAt
+                };
+                // A disk write inside the retried segment, which the helper's contract otherwise
+                // forbids. It is safe only because the reference is stable: the store overwrites
+                // the same file, so a second attempt replaces it rather than orphaning the first.
+                await PrepareApprovalNonceAsync(approval, ct).ConfigureAwait(false);
+                db.ApprovalRequests.Add(approval);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return await ToSnapshotAsync(row, ct).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
         }
         catch (DbUpdateException)
         {
             // The unique execution_id index makes approval creation a durable
             // compare-and-set under concurrent resume/recovery hosts. Re-read
             // the winner rather than surfacing a duplicate approval error.
-            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            // A unique violation is not a transient code, so the helper never retried it.
             await using var retryDb = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
             var winner = await retryDb.ToolExecutions.AsNoTracking().SingleOrDefaultAsync(x =>
                 x.Id == executionId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
@@ -335,6 +373,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         var frozenMode = await ReadFrozenPermissionModeAsync(execution.RunId, cancellationToken).ConfigureAwait(false);
         PreAuthorizationRecord? spent = null;
         string? autoPolicyVersion = null;
+        var readOnlyRelease = false;
         if (string.Equals(frozenMode, "full-access", StringComparison.Ordinal))
         {
             // The frozen manifest and per-instance grants are still enforced by
@@ -392,36 +431,56 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
                 }
             }
 
-            // No grant covered the call, so ask the auto-approve policy — the
-            // third release path. A missing port, an abstaining policy, or an
-            // exhausted budget all leave the approval pending rather than
-            // denying it: a denial is terminal and a human could never grant
-            // the call afterwards. The budget counts this store's own durable
-            // auto-policy decisions for the run, so each release path spends
-            // the budget it can actually see.
+            // No grant covered the call. A read-only, low-risk tool is released
+            // in the ask/default family by the same policy switch the PDP uses:
+            // it cannot change the workspace, so the click adds no authority. A
+            // tool the user listed as human-only still parks. The auto-approve
+            // policy is the next path and only applies to an auto-approve run —
+            // a default/ask run must not silently gain unattended writes.
             if (spent is null)
             {
-                var autoPolicyUses = await db.ApprovalDecisions.AsNoTracking()
-                    .Where(decision => decision.Reason == "auto_policy_approved"
-                        && db.ApprovalRequests.Any(approval => approval.Id == decision.ApprovalRequestId
-                            && approval.RunId == execution.RunId))
-                    .CountAsync(cancellationToken).ConfigureAwait(false);
-                var verdict = _autoPolicy is null
-                    ? null
-                    : await _autoPolicy.EvaluateAsync(new ToolApprovalAutoPolicyContext(
-                        execution.ToolId,
-                        execution.Risk,
-                        execution.RunId,
-                        execution.LaneKey,
-                        execution.ParametersHash,
-                        execution.Id,
-                        autoPolicyUses), cancellationToken).ConfigureAwait(false);
-                if (verdict is null || !verdict.Approved) return null;
-                autoPolicyVersion = verdict.PolicyVersion;
+                var policy = _approvalPolicy?.Current ?? ToolApprovalPolicy.Default;
+                var askFamily = string.Equals(frozenMode, "ask", StringComparison.Ordinal)
+                    || string.Equals(frozenMode, "default", StringComparison.Ordinal)
+                    || ApprovalDelegationModes.IsDelegated(frozenMode);
+                readOnlyRelease = askFamily
+                    && policy.ReleaseReadOnlyInAskMode
+                    && !execution.MutatesWorkspace
+                    && RiskRank(execution.Risk) <= RiskRank("low")
+                    && !policy.IsHumanOnlyTool(execution.ToolId);
+                if (!readOnlyRelease)
+                {
+                    var autoPolicyUses = await db.ApprovalDecisions.AsNoTracking()
+                        .Where(decision => decision.Reason == "auto_policy_approved"
+                            && db.ApprovalRequests.Any(approval => approval.Id == decision.ApprovalRequestId
+                                && approval.RunId == execution.RunId))
+                        .CountAsync(cancellationToken).ConfigureAwait(false);
+                    var verdict = _autoPolicy is null
+                        ? null
+                        : await _autoPolicy.EvaluateAsync(new ToolApprovalAutoPolicyContext(
+                            execution.ToolId,
+                            execution.Risk,
+                            execution.RunId,
+                            execution.LaneKey,
+                            execution.ParametersHash,
+                            execution.Id,
+                            autoPolicyUses,
+                            UseRuntimePolicy: frozenMode is not null), cancellationToken).ConfigureAwait(false);
+                    if (verdict is null || !verdict.Approved) return null;
+                    autoPolicyVersion = verdict.PolicyVersion;
+                }
             }
         }
 
+        // Only a frozen full-access run mints without a grant, a read-only
+        // release or a policy decision. Every other mode keeps the approval
+        // pending so a person can still decide it.
+        if (spent is null && !readOnlyRelease && autoPolicyVersion is null
+            && !string.Equals(frozenMode, "full-access", StringComparison.Ordinal))
+            return null;
+
         var source = spent is not null ? "pre_authorized"
+            : readOnlyRelease ? "read_only_approval_release"
             : autoPolicyVersion is not null ? "auto_policy"
             : "full_access_auto_mint";
         var reason = source == "auto_policy" ? "auto_policy_approved" : source;
@@ -448,7 +507,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             // A policy decision has no human behind it; leaving the column empty
             // keeps the audit trail from attributing it to the run initiator.
             DecidedByPrincipalId = spent?.GrantedByPrincipalId
-                ?? (source == "auto_policy" ? Guid.Empty : run.InitiatedByPrincipalId),
+                ?? (source is "auto_policy" or "read_only_approval_release" ? Guid.Empty : run.InitiatedByPrincipalId),
             CreatedAt = now
         });
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -703,9 +762,11 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             // answered, not that the tool call was wrong. The execution keeps
             // waiting and the lane escalates when the engine consumes
             // approval.park_expired.
+            var expiredNonceRef = approval.NonceSecretReference;
             approval.Status = "expired";
             approval.UpdatedAt = now;
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            await CleanupApprovalNonceAsync(approval.Id, expiredNonceRef, cancellationToken).ConfigureAwait(false);
             if (_lifecycle is not null)
             {
                 await _lifecycle.AppendEventAsync(execution.RunId, "approval.park_expired",
@@ -722,6 +783,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             var executionWindow = approval.ExecutionWindowExpiresAt ?? approval.ExpiresAt;
             if (executionWindow <= now)
             {
+                var expiredNonceRef = approval.NonceSecretReference;
                 approval.Status = "expired";
                 approval.UpdatedAt = now;
                 execution.Status = "failed";
@@ -730,6 +792,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
                 execution.UpdatedAt = now;
                 execution.CompletedAt = execution.UpdatedAt;
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                await CleanupApprovalNonceAsync(approval.Id, expiredNonceRef, cancellationToken).ConfigureAwait(false);
                 return new ToolExecutionStartDecision("not_approved", await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false), execution.SafeErrorMessage);
             }
         }
@@ -741,7 +804,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             || !string.Equals(approval.ToolId, execution.ToolId, StringComparison.Ordinal)
             || !string.Equals(approval.RequestHash, execution.ParametersHash, StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(approval.NonceHash)
-            || string.IsNullOrWhiteSpace(approval.NonceSecretReference))
+            || ((approval.Status is "pending" or "approved") && string.IsNullOrWhiteSpace(approval.NonceSecretReference)))
         {
             execution.Status = "failed";
             execution.ErrorCategory = RunErrorTaxonomy.ApprovalBindingMismatch;
@@ -754,9 +817,21 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         if (approval.Status == "pending") return new ToolExecutionStartDecision("awaiting_approval", snapshot, "Approval is pending.");
         if (approval.Status is "rejected" or "expired" or "cancelled")
         {
+            var rejectionReason = approval.Status == "rejected" && !string.IsNullOrWhiteSpace(approval.DecisionReason)
+                ? approval.DecisionReason.Trim()
+                : null;
             execution.Status = "failed";
             execution.ErrorCategory = RunErrorTaxonomy.NotApproved;
-            execution.SafeErrorMessage = $"Approval decision was '{approval.Status}'.";
+            execution.SafeErrorMessage = rejectionReason is not null
+                ? $"Approval decision was 'rejected': {rejectionReason}"
+                : $"Approval decision was '{approval.Status}'.";
+            ApplyAttribution(execution, new ToolOutcomeAttribution(
+                ToolOutcomes.Blocked,
+                Retryable: false,
+                PolicyRef: $"approval:{approval.Id:N}",
+                AgentGuidance: rejectionReason is not null
+                    ? $"The user rejected this tool call with feedback: {rejectionReason}"
+                    : "The tool call was not approved; do not repeat the identical call without addressing why it was refused."));
             execution.UpdatedAt = now;
             execution.CompletedAt = execution.UpdatedAt;
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -777,13 +852,65 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             || !string.Equals(approval.Decision, "approved", StringComparison.OrdinalIgnoreCase))
             return new ToolExecutionStartDecision("not_approved", snapshot, "Approval is not executable.");
 
+        // The consume-and-start transition is retried as one unit. Every precondition that
+        // guards a write is re-read inside the retried delegate, on a context that attempt
+        // owns, because a rolled-back attempt leaves this outer context's transaction dirty:
+        // reusing it would replay the work on a dead transaction and turn one lock conflict
+        // into a different error.
+        //
+        // Retrying is safe for the reason this path has no tool call in it. The coordinator
+        // only moves rows: it claims the run lease epoch, flips the approval to consumed
+        // through a compare-and-set on ConsumedByExecutionId, and marks the execution running.
+        // Nothing here replays a tool, so the "Never replay a potentially mutating call
+        // automatically" invariant above is about resetting a consumed execution back to a
+        // startable state, and is untouched by this retry.
+        string? consumedNonceRef = null;
+        var started = await SqliteTransientRetry.WriteInTransactionAsync(
+            async ct =>
+            {
+                var (decision, nonceRef) = await ConsumeApprovalAndStartAsync(scope, executionId, approvalId, authority, ct).ConfigureAwait(false);
+                consumedNonceRef = nonceRef;
+                return decision;
+            }, cancellationToken)
+            .ConfigureAwait(false);
+        if (started.Status == "running")
+            await CleanupApprovalNonceAsync(approvalId, consumedNonceRef, cancellationToken).ConfigureAwait(false);
+        return started;
+    }
+
+    /// <summary>
+    /// One attempt at the approval-consume transaction, on a context this attempt owns.
+    /// Re-reads everything the write depends on and re-applies the same guards, so a retry
+    /// after a lock conflict decides on committed state instead of the caller's stale read.
+    /// </summary>
+    private async Task<(ToolExecutionStartDecision Decision, string? NonceReference)> ConsumeApprovalAndStartAsync(
+        TenantContext scope,
+        Guid executionId,
+        Guid approvalId,
+        RunExecutionAuthority? authority,
+        CancellationToken cancellationToken)
+    {
+        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var execution = await db.ToolExecutions.SingleOrDefaultAsync(x =>
+            x.Id == executionId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+            cancellationToken).ConfigureAwait(false);
+        if (execution is null) return (new ToolExecutionStartDecision("not_found", null, "Tool execution was not found."), null);
+        var approval = await db.ApprovalRequests.SingleOrDefaultAsync(x =>
+            x.Id == approvalId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId,
+            cancellationToken).ConfigureAwait(false);
+        if (approval is null || approval.Status != "approved"
+            || !string.Equals(approval.Decision, "approved", StringComparison.OrdinalIgnoreCase))
+            return (new ToolExecutionStartDecision("not_approved",
+                await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false), "Approval is not executable."), null);
+
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         if (authority is not null
             && !await TryClaimRunAuthorityAsync(db, execution, authority, cancellationToken).ConfigureAwait(false))
         {
             await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            return LostRunAuthority(snapshot);
+            return (LostRunAuthority(await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false)), null);
         }
+        var now = DateTimeOffset.UtcNow;
         var consumed = await db.ApprovalRequests
             .Where(x => x.Id == approvalId
                 && x.TenantId == scope.TenantId
@@ -807,10 +934,12 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         if (consumed != 1)
         {
             await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            return new ToolExecutionStartDecision("not_approved", snapshot, "Approval could not be consumed.");
+            return (new ToolExecutionStartDecision("not_approved",
+                await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false), "Approval could not be consumed."), null);
         }
-        // ExecuteUpdate bypasses EF's tracked entity. Keep the in-memory row in
-        // sync so the later execution save cannot restore its former status.
+        var nonceRef = approval.NonceSecretReference;
+        // ExecuteUpdate bypasses EF's tracked entity. Keep the in-memory row in sync so the
+        // later execution save cannot restore its former status.
         approval.Status = "consumed";
         approval.ConsumedByExecutionId = executionId;
         approval.ConsumedAt = now;
@@ -819,7 +948,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         execution.UpdatedAt = now;
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new ToolExecutionStartDecision("running", await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false));
+        return (new ToolExecutionStartDecision("running", await ToSnapshotAsync(execution, cancellationToken).ConfigureAwait(false)), nonceRef);
     }
 
     private static ToolExecutionStartDecision LostRunAuthority(ToolExecutionSnapshot snapshot) =>
@@ -886,13 +1015,19 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         return claimed == 1;
     }
 
-    public async Task<ToolExecutionSnapshot> CompleteAsync(Guid executionId, string resultJson, bool? toolSuccess = null, CancellationToken cancellationToken = default)
+    public async Task<ToolExecutionSnapshot> CompleteAsync(
+        Guid executionId,
+        string resultJson,
+        bool? toolSuccess = null,
+        CancellationToken cancellationToken = default,
+        ToolOutcomeAttribution? attribution = null)
     {
         var row = await GetExecutionForWriteAsync(executionId, cancellationToken).ConfigureAwait(false);
         if (row.Status != "running") return await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false);
         var stored = await StoreResultAsync(row, resultJson, cancellationToken).ConfigureAwait(false);
         row.Status = "completed";
         row.ToolSuccess = toolSuccess;
+        ApplyAttribution(row, attribution);
         row.ResultReference = stored.Value;
         row.ResultHash = stored.Sha256;
         row.ResultLength = stored.Length;
@@ -908,7 +1043,8 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         string status,
         string errorCategory,
         string safeMessage,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        ToolOutcomeAttribution? attribution = null)
     {
         if (status is not ("failed" or "timed_out" or "outcome_unknown" or "cancelled"))
             throw new ArgumentException("Unsupported tool execution terminal status.", nameof(status));
@@ -919,6 +1055,7 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         var stored = await StoreResultAsync(row, body, cancellationToken).ConfigureAwait(false);
         row.Status = status;
         row.ToolSuccess = null;
+        ApplyAttribution(row, attribution);
         row.ResultReference = stored.Value;
         row.ResultHash = stored.Sha256;
         row.ResultLength = stored.Length;
@@ -928,6 +1065,20 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         row.CompletedAt = status == "outcome_unknown" ? null : row.UpdatedAt;
         await SaveExecutionAsync(row, cancellationToken).ConfigureAwait(false);
         return await ToSnapshotAsync(row, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// B5: attribution is written with the terminal transition, never after it, so a reader can
+    /// never observe an attributed terminal row mid-update. A null attribution leaves the columns
+    /// as they were (an older caller, or a cancellation with no honest outcome to name).
+    /// </summary>
+    private static void ApplyAttribution(ToolExecutionRecord row, ToolOutcomeAttribution? attribution)
+    {
+        if (attribution is null) return;
+        row.Outcome = Truncate(attribution.Outcome, 16);
+        row.Retryable = attribution.Retryable;
+        row.PolicyRef = attribution.PolicyRef is { Length: > 0 } policyRef ? Truncate(policyRef, 256) : null;
+        row.AgentGuidance = attribution.AgentGuidance is { Length: > 0 } guidance ? Truncate(guidance, 1024) : null;
     }
 
     public async Task<ToolExecutionRecoveryResult> ApplyRecoveryDecisionAsync(Guid executionId, string decision, CancellationToken cancellationToken = default)
@@ -1053,7 +1204,11 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
             execution.CompletedAt = execution.UpdatedAt = now;
         }
         if (approvals.Count != 0 || executions.Count != 0) await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var approval in approvals)
+            await CleanupApprovalNonceAsync(approval.Id, approval.NonceSecretReference, cancellationToken).ConfigureAwait(false);
     }
+
+    public const int DefaultHistoricalNonceCleanupBatchSize = 256;
 
     /// <summary>
     /// Observer for the expiry paths TryStartAsync only evaluates when a run
@@ -1062,45 +1217,116 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
     /// resume re-enters TryStartAsync, which parks the approval with the
     /// park_expired signal and escalates the lane to awaiting_user); approvals
     /// nobody will ever drive again (run-less, or their run is terminal) are
-    /// expired directly so they cannot sit pending forever.
+    /// expired directly so they cannot sit pending forever. Also runs a bounded
+    /// cleanup sweep for terminal/expired approval nonce secret files.
     /// </summary>
     public async Task<ApprovalExpirySweepResult> SweepExpiredPendingApprovalsAsync(CancellationToken cancellationToken = default)
     {
         var scope = _tenant.Current;
         var now = DateTimeOffset.UtcNow;
-        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        // SQLite cannot translate DateTimeOffset comparisons; load the pending
-        // set and apply the window in memory, mirroring TryConsumeApprovalAsync.
-        var pending = await db.ApprovalRequests.AsNoTracking()
-            .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "pending")
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        var elapsed = pending.Where(x => x.ExpiresAt <= now).ToList();
-        if (elapsed.Count == 0) return new ApprovalExpirySweepResult([], 0);
+        List<ApprovalRequestRecord> elapsed;
+        List<ApprovalRequestRecord> orphaned = [];
+        List<Guid> wakeRunIds = [];
 
-        var runIds = elapsed.Where(x => x.RunId is not null).Select(x => x.RunId!.Value).Distinct().ToList();
-        var runs = await db.Runs.AsNoTracking().Where(x => runIds.Contains(x.Id)).ToListAsync(cancellationToken).ConfigureAwait(false);
-        var liveRunIds = runs.Where(x => !RunStatusMachine.IsTerminal(x.Status)).Select(x => x.Id).ToHashSet();
-
-        var orphaned = elapsed.Where(x => x.RunId is null || !liveRunIds.Contains(x.RunId.Value)).ToList();
-        foreach (var approval in orphaned)
+        await using (var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
         {
-            await db.ApprovalRequests
-                .Where(x => x.Id == approval.Id && x.Status == "pending")
-                .ExecuteUpdateAsync(set => set
-                    .SetProperty(x => x.Status, "expired")
-                    .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
+            // SQLite cannot translate DateTimeOffset comparisons; load the pending
+            // set and apply the window in memory, mirroring TryConsumeApprovalAsync.
+            var pending = await db.ApprovalRequests.AsNoTracking()
+                .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "pending")
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            elapsed = pending.Where(x => x.ExpiresAt <= now).ToList();
+            if (elapsed.Count > 0)
+            {
+                var runIds = elapsed.Where(x => x.RunId is not null).Select(x => x.RunId!.Value).Distinct().ToList();
+                var runs = await db.Runs.AsNoTracking().Where(x => runIds.Contains(x.Id)).ToListAsync(cancellationToken).ConfigureAwait(false);
+                var liveRunIds = runs.Where(x => !RunStatusMachine.IsTerminal(x.Status)).Select(x => x.Id).ToHashSet();
+
+                orphaned = elapsed.Where(x => x.RunId is null || !liveRunIds.Contains(x.RunId.Value)).ToList();
+                foreach (var approval in orphaned)
+                {
+                    await db.ApprovalRequests
+                        .Where(x => x.Id == approval.Id && x.Status == "pending")
+                        .ExecuteUpdateAsync(set => set
+                            .SetProperty(x => x.Status, "expired")
+                            .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
+                }
+
+                // A live run whose approval elapsed is woken, not marked: marking it
+                // here would turn the next TryStartAsync into a hard not_approved
+                // failure instead of the park-and-escalate path the M8 unattended
+                // design requires.
+                wakeRunIds = elapsed
+                    .Where(x => x.RunId is not null && liveRunIds.Contains(x.RunId.Value))
+                    .Select(x => x.RunId!.Value)
+                    .Distinct()
+                    .ToList();
+            }
         }
 
-        // A live run whose approval elapsed is woken, not marked: marking it
-        // here would turn the next TryStartAsync into a hard not_approved
-        // failure instead of the park-and-escalate path the M8 unattended
-        // design requires.
-        var wakeRunIds = elapsed
-            .Where(x => x.RunId is not null && liveRunIds.Contains(x.RunId.Value))
-            .Select(x => x.RunId!.Value)
-            .Distinct()
-            .ToList();
+        foreach (var approval in orphaned)
+            await CleanupApprovalNonceAsync(approval.Id, approval.NonceSecretReference, cancellationToken).ConfigureAwait(false);
+
+        await CleanupTerminalApprovalNoncesAsync(DefaultHistoricalNonceCleanupBatchSize, cancellationToken).ConfigureAwait(false);
+
         return new ApprovalExpirySweepResult(wakeRunIds, orphaned.Count);
+    }
+
+    /// <summary>
+    /// Bounded cleanup pass for historical terminal/expired approvals that still retain a
+    /// <see cref="ApprovalRequestRecord.NonceSecretReference"/> on disk or in the database.
+    /// </summary>
+    public async Task<int> CleanupTerminalApprovalNoncesAsync(int maxBatchSize = DefaultHistoricalNonceCleanupBatchSize, CancellationToken cancellationToken = default)
+    {
+        var scope = _tenant.Current;
+        var take = Math.Clamp(maxBatchSize, 1, 1024);
+        List<(Guid Id, string NonceRef)> stale;
+        await using (var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var rows = await db.ApprovalRequests.AsNoTracking()
+                .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
+                    && x.NonceSecretReference != null
+                    && (x.Status == "consumed" || x.Status == "rejected" || x.Status == "expired" || x.Status == "cancelled"))
+                .OrderBy(x => x.Id)
+                .Take(take)
+                .Select(x => new { x.Id, x.NonceSecretReference })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            stale = rows
+                .Where(x => !string.IsNullOrWhiteSpace(x.NonceSecretReference))
+                .Select(x => (x.Id, x.NonceSecretReference!))
+                .ToList();
+        }
+        if (stale.Count == 0) return 0;
+
+        var cleaned = 0;
+        foreach (var (id, nonceRef) in stale)
+        {
+            if (await CleanupApprovalNonceAsync(id, nonceRef, cancellationToken).ConfigureAwait(false))
+                cleaned++;
+        }
+        return cleaned;
+    }
+
+    private async Task<bool> CleanupApprovalNonceAsync(Guid approvalId, string? nonceReference, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(nonceReference)) return false;
+        try
+        {
+            await _nonceMaterials.DeleteAsync(nonceReference, cancellationToken).ConfigureAwait(false);
+            await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            await db.ApprovalRequests
+                .Where(x => x.Id == approvalId && x.NonceSecretReference == nonceReference
+                    && (x.Status == "consumed" || x.Status == "rejected" || x.Status == "expired" || x.Status == "cancelled"))
+                .ExecuteUpdateAsync(set => set.SetProperty(x => x.NonceSecretReference, (string?)null), cancellationToken)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // Non-fatal IO error: retain NonceSecretReference so the next bounded sweep retries deletion.
+            return false;
+        }
     }
 
     public async Task<Guid> CreateToolApprovalAsync(
@@ -1167,16 +1393,18 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         var protectedNonce = await _nonceMaterials.GetAsync(candidate.NonceSecretReference ?? string.Empty, cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(protectedNonce) || !FixedEquals(candidate.NonceHash, HashNonce(protectedNonce)))
         {
-            await db.ApprovalRequests.Where(x => x.Id == approvalId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "approved")
+            var cancelled = await db.ApprovalRequests.Where(x => x.Id == approvalId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "approved")
                 .ExecuteUpdateAsync(set => set.SetProperty(x => x.Status, "cancelled")
                     .SetProperty(x => x.Decision, "rejected").SetProperty(x => x.DecisionReason, "approval_nonce_unavailable")
                     .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
+            if (cancelled == 1)
+                await CleanupApprovalNonceAsync(approvalId, candidate.NonceSecretReference, cancellationToken).ConfigureAwait(false);
             return false;
         }
 
         if (candidate.ExpiresAt <= now)
         {
-            await db.ApprovalRequests.Where(x => x.Id == approvalId
+            var expired = await db.ApprovalRequests.Where(x => x.Id == approvalId
                 && x.TenantId == scope.TenantId
                 && x.WorkspaceId == scope.WorkspaceId
                 && x.Status == "approved"
@@ -1188,6 +1416,8 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
                 .ExecuteUpdateAsync(set => set
                     .SetProperty(x => x.Status, "expired")
                     .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
+            if (expired == 1)
+                await CleanupApprovalNonceAsync(approvalId, candidate.NonceSecretReference, cancellationToken).ConfigureAwait(false);
             return false;
         }
 
@@ -1205,7 +1435,12 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
                 .SetProperty(x => x.ConsumedByExecutionId, executionGuid)
                 .SetProperty(x => x.ConsumedAt, now)
                 .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-        return updated == 1;
+        if (updated == 1)
+        {
+            await CleanupApprovalNonceAsync(approvalId, candidate.NonceSecretReference, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        return false;
     }
 
     public Task<ToolApprovalDecision> DecideAsync(Guid approvalId, string decision, string? reason, CancellationToken cancellationToken = default) =>
@@ -1222,60 +1457,84 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         if (normalized is not ("approved" or "rejected")) throw new ArgumentException("decision must be approved or rejected", nameof(decision));
         var scope = _tenant.Current;
         var now = DateTimeOffset.UtcNow;
-        await using var db = await _factory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var row = await db.ApprovalRequests.SingleOrDefaultAsync(x => x.Id == approvalId
-            && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false)
-            ?? throw new KeyNotFoundException("Approval was not found.");
-        if (decidedByPrincipalId == Guid.Empty && row.ExecutionId is { } specExecutionId
-            && await db.ToolExecutions.AsNoTracking().AnyAsync(item => item.Id == specExecutionId
-                && item.ToolId == CoreVirtualToolPolicy.SpecProposeToolId, cancellationToken).ConfigureAwait(false))
-            throw new InvalidOperationException("Specification documents require the user's own confirmation.");
-        if (row.ExpiresAt <= now && row.Status == "pending")
+        string? nonceToCleanup = null;
+        try
         {
-            var expired = await db.ApprovalRequests.Where(x => x.Id == approvalId
-                    && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
-                    && x.Status == "pending")
-                .ExecuteUpdateAsync(set => set
-                    .SetProperty(x => x.Status, "expired")
-                    .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-            if (expired == 1)
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            else
-                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException("Approval is no longer actionable.");
+            var decided = await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
+            {
+                nonceToCleanup = null;
+                await using var db = await _factory.CreateDbContextAsync(ct).ConfigureAwait(false);
+                await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                var row = await db.ApprovalRequests.SingleOrDefaultAsync(x => x.Id == approvalId
+                    && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, ct).ConfigureAwait(false)
+                    ?? throw new KeyNotFoundException("Approval was not found.");
+                if (decidedByPrincipalId == Guid.Empty && row.ExecutionId is { } specExecutionId
+                    && await db.ToolExecutions.AsNoTracking().AnyAsync(item => item.Id == specExecutionId
+                        && item.ToolId == CoreVirtualToolPolicy.SpecProposeToolId, ct).ConfigureAwait(false))
+                    throw new InvalidOperationException("Specification documents require the user's own confirmation.");
+                if (row.ExpiresAt <= now && row.Status == "pending")
+                {
+                    var expired = await db.ApprovalRequests.Where(x => x.Id == approvalId
+                            && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
+                            && x.Status == "pending")
+                        .ExecuteUpdateAsync(set => set
+                            .SetProperty(x => x.Status, "expired")
+                            .SetProperty(x => x.UpdatedAt, now), ct).ConfigureAwait(false);
+                    if (expired == 1)
+                    {
+                        nonceToCleanup = row.NonceSecretReference;
+                        await transaction.CommitAsync(ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await transaction.RollbackAsync(ct).ConfigureAwait(false);
+                    }
+                    throw new InvalidOperationException("Approval is no longer actionable.");
+                }
+                if (row.Status != "pending")
+                {
+                    await transaction.RollbackAsync(ct).ConfigureAwait(false);
+                    throw new InvalidOperationException("Approval is no longer actionable.");
+                }
+                var decisionReason = string.IsNullOrWhiteSpace(reason) ? null : Truncate(reason, 4096);
+                var changed = await db.ApprovalRequests.Where(x => x.Id == approvalId
+                        && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
+                        && x.Status == "pending")
+                    .ExecuteUpdateAsync(set => set
+                        .SetProperty(x => x.Status, normalized)
+                        .SetProperty(x => x.Decision, normalized)
+                        .SetProperty(x => x.DecisionReason, decisionReason)
+                        .SetProperty(x => x.DecidedAt, now)
+                        // The execution window only starts on an approval: after it
+                        // lapses the approved call hard-fails instead of replaying.
+                        .SetProperty(x => x.ExecutionWindowExpiresAt, normalized == "approved" ? now.Add(_executionWindow) : (DateTimeOffset?)null)
+                        .SetProperty(x => x.UpdatedAt, now), ct).ConfigureAwait(false);
+                if (changed != 1)
+                {
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                    throw new InvalidOperationException("Approval is no longer actionable.");
+                }
+                if (normalized == "rejected")
+                    nonceToCleanup = row.NonceSecretReference;
+                db.ApprovalDecisions.Add(new ApprovalDecisionRecord
+                {
+                    Id = Guid.NewGuid(), ApprovalRequestId = row.Id, Decision = normalized, Reason = decisionReason,
+                    DecidedByPrincipalId = decidedByPrincipalId ?? scope.PrincipalId, CreatedAt = now
+                });
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return new ToolApprovalDecision(row.Id, normalized, row.RunId, row.TaskId, row.ExecutionId, now);
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (nonceToCleanup is not null)
+                await CleanupApprovalNonceAsync(approvalId, nonceToCleanup, cancellationToken).ConfigureAwait(false);
+            return decided;
         }
-        if (row.Status != "pending")
+        catch (InvalidOperationException) when (nonceToCleanup is not null)
         {
-            await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException("Approval is no longer actionable.");
+            await CleanupApprovalNonceAsync(approvalId, nonceToCleanup, cancellationToken).ConfigureAwait(false);
+            throw;
         }
-        var decisionReason = string.IsNullOrWhiteSpace(reason) ? null : Truncate(reason, 4096);
-        var changed = await db.ApprovalRequests.Where(x => x.Id == approvalId
-                && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId
-                && x.Status == "pending")
-            .ExecuteUpdateAsync(set => set
-                .SetProperty(x => x.Status, normalized)
-                .SetProperty(x => x.Decision, normalized)
-                .SetProperty(x => x.DecisionReason, decisionReason)
-                .SetProperty(x => x.DecidedAt, now)
-                // The execution window only starts on an approval: after it
-                // lapses the approved call hard-fails instead of replaying.
-                .SetProperty(x => x.ExecutionWindowExpiresAt, normalized == "approved" ? now.Add(_executionWindow) : (DateTimeOffset?)null)
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-        if (changed != 1)
-        {
-            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            throw new InvalidOperationException("Approval is no longer actionable.");
-        }
-        db.ApprovalDecisions.Add(new ApprovalDecisionRecord
-        {
-            Id = Guid.NewGuid(), ApprovalRequestId = row.Id, Decision = normalized, Reason = decisionReason,
-            DecidedByPrincipalId = decidedByPrincipalId ?? scope.PrincipalId, CreatedAt = now
-        });
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new ToolApprovalDecision(row.Id, normalized, row.RunId, row.TaskId, row.ExecutionId, now);
     }
 
     private async Task<ToolExecutionRecord> GetExecutionForWriteAsync(Guid executionId, CancellationToken cancellationToken)
@@ -1361,7 +1620,8 @@ public sealed class ToolApprovalCoordinator : IToolApprovalCoordinator, IToolExe
         row.ApprovalId, row.ToolId, row.ToolCallKey, row.Risk, row.MutatesWorkspace, row.RequiresApproval, row.Status, parametersJson,
         row.ParametersHash, row.Attempt, resultJson, row.ErrorCategory, row.SafeErrorMessage, row.CreatedAt, row.UpdatedAt, row.CompletedAt,
         row.PermissionRequestId, row.AuthorizationDecisionId, row.CapabilityLeaseId, row.LeaseUses,
-        row.WorkspaceSnapshotId, row.WorkspaceSnapshotHash, row.LaneKey, row.ToolSuccess);
+        row.WorkspaceSnapshotId, row.WorkspaceSnapshotHash, row.LaneKey, row.ToolSuccess,
+        row.Outcome, row.Retryable, row.PolicyRef, row.AgentGuidance);
 
     // Action approvals carry a server-generated, one-time nonce. Only its hash
     // and a protected-material reference are persisted; the material is never

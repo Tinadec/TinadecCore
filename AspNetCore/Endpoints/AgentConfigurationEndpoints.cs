@@ -12,26 +12,31 @@ namespace TinadecCore.AspNetCore.Endpoints;
 
 public static class AgentConfigurationEndpoints
 {
+    private static readonly JsonSerializerOptions SnakeCaseJsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+
     public static IEndpointRouteBuilder MapAgentConfigurationEndpoints(this IEndpointRouteBuilder app)
     {
         // Agents
-        app.MapGet("/api/v1/agents", ListAgents);
-        app.MapPost("/api/v1/agents", CreateAgent);
-        app.MapGet("/api/v1/agents/{id:guid}", GetAgent);
+        app.MapGet("/api/v1/agents", ListAgents).Produces<IReadOnlyList<AgentDefinitionResponseDto>>(StatusCodes.Status200OK);
+        app.MapPost("/api/v1/agents", CreateAgent).Produces<AgentDefinitionResponseDto>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status400BadRequest);
+        app.MapGet("/api/v1/agents/{id:guid}", GetAgent).Produces<AgentDefinitionResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
         app.MapPut("/api/v1/agents/{id:guid}/runtime-binding", PutAgentRuntimeBinding);
-        app.MapPut("/api/v1/agents/{id:guid}/draft", UpdateAgentDraft);
-        app.MapPost("/api/v1/agents/{id:guid}/publish", PublishAgent);
-        app.MapPost("/api/v1/agents/{id:guid}/archive", ArchiveAgent);
+        app.MapPut("/api/v1/agents/{id:guid}/draft", UpdateAgentDraft).Produces<AgentDefinitionResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPost("/api/v1/agents/{id:guid}/publish", PublishAgent).Produces<AgentPublishResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPost("/api/v1/agents/{id:guid}/archive", ArchiveAgent).Produces<AgentDefinitionResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
         app.MapGet("/api/v1/agents/{id:guid}/versions", ListAgentVersions);
         app.MapGet("/api/v1/agents/{id:guid}/versions/{versionId:guid}", GetAgentVersion);
 
         // Agent Modes
-        app.MapGet("/api/v1/agent-modes", ListModes);
-        app.MapPost("/api/v1/agent-modes", CreateMode);
-        app.MapGet("/api/v1/agent-modes/{id:guid}", GetMode);
-        app.MapPut("/api/v1/agent-modes/{id:guid}/draft", UpdateModeDraft);
-        app.MapPost("/api/v1/agent-modes/{id:guid}/publish", PublishMode);
-        app.MapPost("/api/v1/agent-modes/{id:guid}/archive", ArchiveMode);
+        app.MapGet("/api/v1/agent-mode-runtime-policies", ListModeRuntimePolicies);
+        app.MapGet("/api/v1/agent-modes", ListModes).Produces<IReadOnlyList<AgentModeSummaryResponseDto>>(StatusCodes.Status200OK);
+        app.MapPost("/api/v1/agent-modes", CreateMode).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status400BadRequest);
+        app.MapGet("/api/v1/agent-modes/{id:guid}", GetMode).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPut("/api/v1/agent-modes/{id:guid}/draft", UpdateModeDraft).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPost("/api/v1/agent-modes/{id:guid}/clone", CloneMode).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status201Created).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapDelete("/api/v1/agent-modes/{id:guid}", DeleteMode).Produces<ModeDeletedResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPost("/api/v1/agent-modes/{id:guid}/publish", PublishMode).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapPost("/api/v1/agent-modes/{id:guid}/archive", ArchiveMode).Produces<AgentModeTopologyResponseDto>(StatusCodes.Status200OK).ProducesProblem(StatusCodes.Status404NotFound);
         app.MapGet("/api/v1/agent-modes/{id:guid}/versions", ListModeVersions);
         app.MapGet("/api/v1/agent-modes/{id:guid}/versions/{versionId:guid}", GetModeVersion);
 
@@ -219,13 +224,18 @@ public static class AgentConfigurationEndpoints
         var definitions = await db.AgentDefinitions.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w).ToListAsync(ct);
         var modes = await db.AgentModes.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w).ToDictionaryAsync(x => x.Id, ct);
         var nodes = await db.ModeNodes.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w).ToListAsync(ct);
-        var latestModeVersions = (await db.ModeVersions.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "published").ToListAsync(ct))
-            .GroupBy(x => x.AgentModeId).ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.Version).First());
-        var latestAgentVersions = (await db.AgentVersions.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "published").ToListAsync(ct))
-            .GroupBy(x => x.AgentDefinitionId).ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.Version).First());
-        await using var lifecycle = await lifecycleFactory.CreateDbContextAsync(ct);
-        var recentInvocations = (await lifecycle.ModelInvocations.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "succeeded").ToListAsync(ct))
-            .GroupBy(x => x.AgentDefinitionId).ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.CompletedAt).First());
+        var latestModeVersionIds = (await db.ModeVersions.AsNoTracking()
+                .Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "published")
+                .Select(x => new { x.AgentModeId, x.Id, x.Version })
+                .ToListAsync(ct))
+            .GroupBy(x => x.AgentModeId)
+            .ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.Version).First().Id);
+        var latestAgentVersionIds = (await db.AgentVersions.AsNoTracking()
+                .Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "published")
+                .Select(x => new { x.AgentDefinitionId, x.Id, x.Version })
+                .ToListAsync(ct))
+            .GroupBy(x => x.AgentDefinitionId)
+            .ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.Version).First().Id);
         var bindings = (await db.AgentRuntimeBindings.AsNoTracking().Where(x => x.TenantId == t && x.WorkspaceId == w).ToListAsync(ct))
             .GroupBy(x => x.AgentDefinitionId).ToDictionary(x => x.Key, x => x.OrderByDescending(v => v.UpdatedAt).First());
         var ownership = await LoadPackOwnershipAsync(db, t, w, ct);
@@ -236,12 +246,37 @@ public static class AgentConfigurationEndpoints
             && (string.IsNullOrWhiteSpace(layer) || string.Equals(definition.Layer, layer, StringComparison.OrdinalIgnoreCase))
             && (!ownership.TryGetValue(definition.Id, out var owner) || string.Equals(owner.Status, "active", StringComparison.Ordinal))).ToArray();
         var visibleIds = visibleDefinitions.Select(x => x.Id).ToHashSet();
-        var previewRequests = nodes.Where(node => visibleIds.Contains(node.AgentDefinitionId) && latestModeVersions.ContainsKey(node.ModeId))
+
+        Dictionary<Guid, ModelInvocationRecord> recentInvocations;
+        if (visibleIds.Count == 0)
+        {
+            recentInvocations = new Dictionary<Guid, ModelInvocationRecord>();
+        }
+        else
+        {
+            await using var lifecycle = await lifecycleFactory.CreateDbContextAsync(ct);
+            var recentMeta = await lifecycle.ModelInvocations.AsNoTracking()
+                .Where(x => x.TenantId == t && x.WorkspaceId == w && x.Status == "succeeded" && visibleIds.Contains(x.AgentDefinitionId))
+                .Select(x => new { x.Id, x.AgentDefinitionId, x.CompletedAt })
+                .ToListAsync(ct);
+            var latestInvocationIds = recentMeta
+                .GroupBy(x => x.AgentDefinitionId)
+                .Select(g => g.OrderByDescending(v => v.CompletedAt).First().Id)
+                .ToArray();
+            recentInvocations = latestInvocationIds.Length == 0
+                ? new Dictionary<Guid, ModelInvocationRecord>()
+                : await lifecycle.ModelInvocations.AsNoTracking()
+                    .Where(x => latestInvocationIds.Contains(x.Id))
+                    .ToDictionaryAsync(x => x.AgentDefinitionId, ct);
+        }
+
+        var nodesByAgent = nodes.GroupBy(x => x.AgentDefinitionId).ToDictionary(g => g.Key, g => g.ToArray());
+        var previewRequests = nodes.Where(node => visibleIds.Contains(node.AgentDefinitionId) && latestModeVersionIds.ContainsKey(node.ModeId))
             .Select(node => new ModelResolutionPreviewRequestDto
             {
                 AgentDefinitionId = node.AgentDefinitionId,
-                AgentVersionId = latestAgentVersions.GetValueOrDefault(node.AgentDefinitionId)?.Id,
-                ModeVersionId = latestModeVersions[node.ModeId].Id,
+                AgentVersionId = latestAgentVersionIds.TryGetValue(node.AgentDefinitionId, out var avId) ? avId : (Guid?)null,
+                ModeVersionId = latestModeVersionIds[node.ModeId],
                 NodeKey = node.NodeKey
             }).DistinctBy(request => (request.AgentDefinitionId, request.ModeVersionId, request.NodeKey)).ToArray();
         var previewResults = await modelResolver.PreviewBatchAsync(previewRequests, ct).ConfigureAwait(false);
@@ -253,15 +288,16 @@ public static class AgentConfigurationEndpoints
         {
             // A disabled pack's rows stay in the store (re-enabling is lossless)
             // but leave the selectable directory.
-            latestAgentVersions.TryGetValue(definition.Id, out var agentVersion);
+            var hasAgentVersion = latestAgentVersionIds.TryGetValue(definition.Id, out var agentVersionId);
             recentInvocations.TryGetValue(definition.Id, out var invocation);
-            var usages = nodes.Where(x => x.AgentDefinitionId == definition.Id).Select(node =>
+            var agentNodes = nodesByAgent.GetValueOrDefault(definition.Id) ?? Array.Empty<ModeNodeRecord>();
+            var usages = agentNodes.Select(node =>
             {
                 modes.TryGetValue(node.ModeId, out var mode);
-                latestModeVersions.TryGetValue(node.ModeId, out var modeVersion);
+                var hasModeVersion = latestModeVersionIds.TryGetValue(node.ModeId, out var modeVersionId);
                 return new AgentModeUsageDto
                 {
-                    ModeId = node.ModeId, ModeVersionId = modeVersion?.Id, ModeSlug = mode?.Slug ?? "missing-mode",
+                    ModeId = node.ModeId, ModeVersionId = hasModeVersion ? modeVersionId : (Guid?)null, ModeSlug = mode?.Slug ?? "missing-mode",
                     NodeKey = node.NodeKey,
                     ModelStrategyOverride = string.IsNullOrWhiteSpace(node.ModelStrategyOverrideJson) ? null : ModelStrategyJson.Parse(node.ModelStrategyOverrideJson)
                 };
@@ -279,10 +315,13 @@ public static class AgentConfigurationEndpoints
             result.Add(new AgentDirectoryItemDto
             {
                 Id = definition.Id, Slug = definition.Slug, DisplayName = definition.DisplayName,
+                I18n = i18nMap(definition.I18nJson),
                 Layer = definition.Layer, Role = definition.Role, SourceKind = definition.SourceKind,
-                SourceKey = definition.SourceKey, Managed = definition.Managed, Writable = !definition.Managed && definition.Status != "archived",
+                SourceKey = definition.SourceKey, BasePromptPipelineId = definition.BasePromptPipelineId,
+                Provenance = i18nElement(definition.ProvenanceJson),
+                Managed = definition.Managed, Writable = !definition.Managed && definition.Status != "archived",
                 Enabled = definition.Enabled, Status = definition.Status, Revision = definition.Revision, Version = definition.Version,
-                CurrentVersionId = agentVersion?.Id, ConfiguredStrategy = configuredStrategy,
+                CurrentVersionId = hasAgentVersion ? agentVersionId : (Guid?)null, ConfiguredStrategy = configuredStrategy,
                 ModeUsages = usages, EffectivePreviews = previews,
                 RecentInvocation = invocation is null ? null : ToInvocationDto(invocation), UpdatedAt = definition.UpdatedAt,
                 PackId = packOwner.PackId,
@@ -418,8 +457,28 @@ public static class AgentConfigurationEndpoints
         var slug = el.TryGetProperty("slug", out var s) ? s.GetString() : null;
         var name = el.TryGetProperty("display_name", out var n) ? n.GetString() : el.TryGetProperty("name", out var n2) ? n2.GetString() : null;
         var layer = el.TryGetProperty("layer", out var l) ? l.GetString() : "operation";
-        AgentConfigurationService.ValidateLayer(layer!);
+        try { AgentConfigurationService.ValidateLayer(layer!); }
+        catch (ArgumentException ex) { return Results.BadRequest(new { code = "invalid_request", message = ex.Message }); }
         if (string.IsNullOrWhiteSpace(name)) return Results.BadRequest(new { code = "invalid_request", message = "display_name is required" });
+        string sourceKind = "custom";
+        if (el.TryGetProperty("source_kind", out var skEl) && skEl.ValueKind != JsonValueKind.Null)
+        {
+            if (skEl.ValueKind != JsonValueKind.String)
+                return Results.BadRequest(new { code = "invalid_request", message = "source_kind must be a string." });
+            try { sourceKind = AgentConfigurationService.ValidateSourceKind(skEl.GetString()); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { code = "invalid_request", message = ex.Message }); }
+        }
+        string? provenanceJson = null;
+        if (el.TryGetProperty("provenance", out var provEl) && provEl.ValueKind != JsonValueKind.Null)
+        {
+            if (provEl.ValueKind != JsonValueKind.Object)
+                return Results.BadRequest(new { code = "invalid_request", message = "provenance must be a JSON object or null." });
+            provenanceJson = provEl.GetRawText();
+            if (provenanceJson.Length > 4096)
+                return Results.BadRequest(new { code = "invalid_request", message = "provenance must be at most 4096 characters." });
+        }
+        if (!TryParseOptionalGuid(el, "base_prompt_pipeline_id", out var basePromptPipelineId, out var bpErr))
+            return Results.BadRequest(new { code = "invalid_request", message = bpErr });
         // model_strategy validation
         if (el.TryGetProperty("model_strategy", out var msEl))
         {
@@ -428,16 +487,21 @@ public static class AgentConfigurationEndpoints
         }
         var (t, w, p) = Ctx(a);
         await using var db = await f.CreateDbContextAsync(ct);
+        var computedSlug = Slug(slug, name!);
+        var sourceKey = el.TryGetProperty("source_key", out var sKeyEl) && sKeyEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(sKeyEl.GetString())
+            ? sKeyEl.GetString()!.Trim()
+            : computedSlug;
         var rec = new AgentDefinitionRecord
         {
-            Id = Guid.NewGuid(), TenantId = t, WorkspaceId = w, Slug = Slug(slug, name!), DisplayName = name!, Layer = layer!.Trim().ToLowerInvariant(),
+            Id = Guid.NewGuid(), TenantId = t, WorkspaceId = w, Slug = computedSlug, DisplayName = name!, Layer = layer!.Trim().ToLowerInvariant(),
             Role = el.TryGetProperty("role", out var r) ? r.GetString() ?? "" : "",
+            BasePromptPipelineId = basePromptPipelineId,
             CapabilitiesJson = el.TryGetProperty("capabilities", out var c) ? c.GetRawText() : "[]",
             ModelStrategyJson = el.TryGetProperty("model_strategy", out var ms) ? ms.GetRawText() : el.TryGetProperty("model_strategy_json", out var ms2) ? ms2.GetRawText() : null,
             ToolScopeJson = el.TryGetProperty("tool_scope", out var ts) ? ts.GetRawText() : el.TryGetProperty("allowed_tools", out var at) ? at.GetRawText() : "[]",
             SystemPrompt = el.TryGetProperty("system_prompt", out var sp) && sp.ValueKind == JsonValueKind.String ? sp.GetString() : null,
             Description = el.TryGetProperty("description", out var de) && de.ValueKind == JsonValueKind.String ? de.GetString() : null,
-            SourceKind = "custom", SourceKey = Slug(slug, name!), Managed = false,
+            SourceKind = sourceKind, SourceKey = sourceKey, ProvenanceJson = provenanceJson, Managed = false,
             Enabled = !el.TryGetProperty("enabled", out var en) || en.ValueKind != JsonValueKind.False,
             Status = "draft", Revision = 1, Version = 0, CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow, CreatedByPrincipalId = p, UpdatedByPrincipalId = p
         };
@@ -464,7 +528,39 @@ public static class AgentConfigurationEndpoints
         if (await packs.FindManagedResourceAsync("agent", id, ct) is { } managed) return ManagedReadOnly(managed);
         if (rec.Status == "archived") return Results.Conflict(new { code = "conflict", message = "Archived agent cannot be edited" });
         if (exp >= 0 && rec.Revision != exp) return Results.Json(new { code = "conflict", message = "Revision conflict" }, statusCode: 412);
-        if (el.TryGetProperty("layer", out var l)) { AgentConfigurationService.ValidateLayer(l.GetString()!); rec.Layer = l.GetString()!.Trim().ToLowerInvariant(); }
+        if (el.TryGetProperty("layer", out var l))
+        {
+            try { AgentConfigurationService.ValidateLayer(l.GetString()!); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { code = "invalid_request", message = ex.Message }); }
+            rec.Layer = l.GetString()!.Trim().ToLowerInvariant();
+        }
+        if (el.TryGetProperty("source_kind", out var skEl) && skEl.ValueKind != JsonValueKind.Null)
+        {
+            if (skEl.ValueKind != JsonValueKind.String)
+                return Results.BadRequest(new { code = "invalid_request", message = "source_kind must be a string." });
+            try { rec.SourceKind = AgentConfigurationService.ValidateSourceKind(skEl.GetString()); }
+            catch (ArgumentException ex) { return Results.BadRequest(new { code = "invalid_request", message = ex.Message }); }
+        }
+        if (el.TryGetProperty("provenance", out var provEl))
+        {
+            if (provEl.ValueKind == JsonValueKind.Null)
+                rec.ProvenanceJson = null;
+            else if (provEl.ValueKind != JsonValueKind.Object)
+                return Results.BadRequest(new { code = "invalid_request", message = "provenance must be a JSON object or null." });
+            else
+            {
+                var provRaw = provEl.GetRawText();
+                if (provRaw.Length > 4096)
+                    return Results.BadRequest(new { code = "invalid_request", message = "provenance must be at most 4096 characters." });
+                rec.ProvenanceJson = provRaw;
+            }
+        }
+        if (el.TryGetProperty("base_prompt_pipeline_id", out _))
+        {
+            if (!TryParseOptionalGuid(el, "base_prompt_pipeline_id", out var bpId, out var bpErr))
+                return Results.BadRequest(new { code = "invalid_request", message = bpErr });
+            rec.BasePromptPipelineId = bpId;
+        }
         if (el.TryGetProperty("display_name", out var n)) rec.DisplayName = n.GetString() ?? rec.DisplayName;
         if (el.TryGetProperty("name", out var n2) && string.IsNullOrWhiteSpace(rec.DisplayName)) rec.DisplayName = n2.GetString() ?? rec.DisplayName;
         if (el.TryGetProperty("role", out var r)) rec.Role = r.GetString() ?? rec.Role;
@@ -499,7 +595,7 @@ public static class AgentConfigurationEndpoints
             if (err is not null) return Results.BadRequest(new { code = "invalid_request", message = err });
         }
         var ver = (await db.AgentVersions.Where(x => x.AgentDefinitionId == id).MaxAsync(x => (int?)x.Version, ct) ?? 0) + 1;
-        var snap = JsonSerializer.Serialize(ToAgentDto(rec), new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower });
+        var snap = JsonSerializer.Serialize(ToAgentDto(rec), SnakeCaseJsonOptions);
         var vrec = new AgentVersionRecord { Id = Guid.NewGuid(), TenantId = t, WorkspaceId = w, AgentDefinitionId = id, Version = ver, Layer = rec.Layer, Role = rec.Role, SnapshotJson = snap, ContentHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(snap))).ToLowerInvariant(), ContentLength = snap.Length, Status = "published", Revision = 1, CreatedAt = DateTimeOffset.UtcNow, CreatedByPrincipalId = p };
         db.AgentVersions.Add(vrec);
         rec.Version = ver; rec.Revision++; rec.UpdatedAt = DateTimeOffset.UtcNow; rec.Status = "published";
@@ -559,6 +655,26 @@ public static class AgentConfigurationEndpoints
     }
 
     // ── modes ──
+    static IResult ListModeRuntimePolicies()
+    {
+        var definitions = ModeRuntimePolicyRegistry.Definitions
+            .OrderBy(d => d.Kind, StringComparer.Ordinal)
+            .Select(d => new ModeRuntimePolicyDefinitionDto
+            {
+                Kind = d.Kind,
+                Version = d.Version,
+                RequiredCoreCapability = d.RequiredCoreCapability,
+                Features = d.Features.OrderBy(f => f, StringComparer.Ordinal).ToArray(),
+                RequiredFeatures = d.RequiredFeatures,
+                Dependencies = d.Dependencies
+                    .Select(x => new ModePolicyFeatureDependencyDto { Feature = x.Feature, Requires = x.Requires })
+                    .ToArray(),
+                DefaultSettings = d.DefaultSettings,
+            })
+            .ToArray();
+        return Results.Ok(definitions);
+    }
+
     static async Task<IResult> ListModes(IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, HttpRequest req, CancellationToken ct)
     {
         var (t,w,_) = Ctx(a);
@@ -587,206 +703,81 @@ public static class AgentConfigurationEndpoints
         {
             latestVersions.TryGetValue(r.Id, out var version);
             ownership.TryGetValue(r.Id, out var owner);
-            return ToModeDto(r, version?.Id, version?.Version, owner.PackId, owner.Status);
+            return ToModeDto(r, version?.Id, version?.Version, owner.PackId, owner.Status, version?.SnapshotJson);
         }));
     }
-    static async Task<IResult> CreateMode(HttpRequest req, IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, CancellationToken ct)
+    static async Task<IResult> CreateMode(HttpRequest req, HttpResponse response, IAgentTopologyService topology, CancellationToken ct)
     {
         var el = await JsonSerializer.DeserializeAsync<JsonElement>(req.Body, cancellationToken: ct);
-        var slug = el.TryGetProperty("slug", out var s) ? s.GetString() : null;
-        var name = el.TryGetProperty("display_name", out var n) ? n.GetString() : el.TryGetProperty("name", out var n2) ? n2.GetString() : "mode";
-        var (t,w,p)=Ctx(a);
-        await using var db= await f.CreateDbContextAsync(ct);
-        var policyResult = ParseRuntimePolicy(el);
-        if (policyResult.Error is not null) return Results.BadRequest(new { code = "invalid_runtime_policy", message = policyResult.Error });
-        var rec = new AgentModeRecord{ Id=Guid.NewGuid(), TenantId=t, WorkspaceId=w, Slug=Slug(slug,name!), DisplayName=name!, Description= el.TryGetProperty("description",out var d)? d.GetString():null, RuntimePolicyJson=policyResult.Json, Status="draft", Revision=1, Version=0, CreatedAt=DateTimeOffset.UtcNow, UpdatedAt=DateTimeOffset.UtcNow, CreatedByPrincipalId=p, UpdatedByPrincipalId=p};
-        db.AgentModes.Add(rec); try{await db.SaveChangesAsync(ct);}catch(DbUpdateException){return Results.Conflict(new{code="conflict",message="Draft slug exists"});}
-        // optional inline nodes/edges
-        await UpsertModeTopology(db, rec, el, t, w, ct);
-        await db.SaveChangesAsync(ct);
-        return Results.Created($"/api/v1/agent-modes/{rec.Id}", ToModeDto(rec));
+        var result = await topology.CreateDraftAsync(el, ct);
+        if (!result.Ok) return TopologyFailure(result);
+        if (result.Revision is { } rev) SetEtag(response, rev);
+        return Results.Created($"/api/v1/agent-modes/{result.ModeId}", result.Mode);
     }
-static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, IAgentPackService packs, CancellationToken ct)
+    static async Task<IResult> GetMode(Guid id, HttpResponse response, IAgentTopologyService topology, CancellationToken ct)
     {
-        var (t,w,_)=Ctx(a); await using var db=await f.CreateDbContextAsync(ct);
-        var rec=await db.AgentModes.FirstOrDefaultAsync(x=>x.Id==id && x.TenantId==t && x.WorkspaceId==w, ct);
-        if(rec is null) return Results.NotFound(new{code="not_found"});
-        if (string.Equals(rec.Status, "archived", StringComparison.OrdinalIgnoreCase)) return Results.NotFound(new{code="not_found", message="Mode is archived."});
-        // Read returns the current topology for any live status: draft edits read the
-        // draft projection; published/managed modes read the published projection. The
-        // draft-only guard belongs on writes (update/publish), not on this read.
-        var isDraft = string.Equals(rec.Status, "draft", StringComparison.OrdinalIgnoreCase);
-        var nodeStatus = isDraft ? "draft" : "published";
-        var nodes=await db.ModeNodes.Where(x=>x.ModeId==id && x.TenantId==t && x.WorkspaceId==w && x.Status==nodeStatus).ToListAsync(ct);
-        var edges=await db.ModeEdges.Where(x=>x.ModeId==id && x.TenantId==t && x.WorkspaceId==w && x.Status==nodeStatus).ToListAsync(ct);
-        var layout=await db.CanvasLayouts.FirstOrDefaultAsync(x=>x.ModeId==id && x.TenantId==t && x.WorkspaceId==w && x.Status==nodeStatus, ct);
-        var managed = await packs.FindManagedResourceAsync("mode", id, ct) is not null;
-        return Results.Ok(new{ id=rec.Id, slug=rec.Slug, display_name=rec.DisplayName, description=rec.Description, runtime_policy=rec.RuntimePolicyJson != null ? JsonSerializer.Deserialize<JsonElement>(rec.RuntimePolicyJson) : (JsonElement?)null, status=rec.Status, revision=rec.Revision, version=rec.Version, managed, nodes=nodes.Select(n=>new{ id=n.Id, node_key=n.NodeKey, agent_definition_id=n.AgentDefinitionId, layer=n.Layer, label=n.Label, position= n.PositionJson!=null? JsonSerializer.Deserialize<JsonElement>(n.PositionJson): (JsonElement?)null, config= n.ConfigJson!=null? JsonSerializer.Deserialize<JsonElement>(n.ConfigJson): (JsonElement?)null, model_strategy_override = n.ModelStrategyOverrideJson!=null ? JsonSerializer.Deserialize<JsonElement>(n.ModelStrategyOverrideJson) : (JsonElement?)null}), edges=edges.Select(e=>new{ id=e.Id, edge_key=e.EdgeKey, source_node_key=e.SourceNodeKey, target_node_key=e.TargetNodeKey}), canvas_layout= layout!=null? JsonSerializer.Deserialize<JsonElement>(layout.LayoutJson): (JsonElement?)null, created_at=rec.CreatedAt, updated_at=rec.UpdatedAt});
+        var result = await topology.GetAsync(id, ct);
+        if (!result.Ok) return TopologyFailure(result);
+        if (result.Revision is { } rev) SetEtag(response, rev);
+        return Results.Ok(result.Mode);
     }
 
-    static async Task<IResult> UpdateModeDraft(Guid id, HttpRequest req, IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, IAgentPackService packs, CancellationToken ct)
+    static async Task<IResult> UpdateModeDraft(Guid id, HttpRequest req, HttpResponse response, IAgentTopologyService topology, CancellationToken ct)
     {
-        var el=await JsonSerializer.DeserializeAsync<JsonElement>(req.Body,cancellationToken:ct);
-        var exp=IfMatch(req); var (t,w,p)=Ctx(a); await using var db=await f.CreateDbContextAsync(ct);
-        var rec=await db.AgentModes.FirstOrDefaultAsync(x=>x.Id==id && x.TenantId==t && x.WorkspaceId==w, ct);
-        if(rec is null) return Results.NotFound(new{code="not_found"});
-        if (await packs.FindManagedResourceAsync("mode", id, ct) is { } managed) return ManagedReadOnly(managed);
-        if(exp>=0 && rec.Revision!=exp) return Results.Json(new{code="conflict",message="Revision conflict"},statusCode:412);
-        if(!string.Equals(rec.Status, "draft", StringComparison.OrdinalIgnoreCase)) return Results.Conflict(new{code="not_draft",message="Only a draft mode can be published."});
-        if(el.TryGetProperty("display_name",out var n)) rec.DisplayName=n.GetString()??rec.DisplayName;
-        if(el.TryGetProperty("description",out var d)) rec.Description=d.GetString();
-        var policyResult = ParseRuntimePolicy(el);
-        if (policyResult.Error is not null) return Results.BadRequest(new { code = "invalid_runtime_policy", message = policyResult.Error });
-        if (el.TryGetProperty("runtime_policy", out _)) rec.RuntimePolicyJson = policyResult.Json;
-        rec.Revision++; rec.UpdatedAt=DateTimeOffset.UtcNow; rec.UpdatedByPrincipalId=p; rec.Status="draft";
-        await UpsertModeTopology(db, rec, el, t, w, ct);
-        try{await db.SaveChangesAsync(ct);}catch(DbUpdateConcurrencyException){return Results.Json(new{code="conflict",message="Concurrent"},statusCode:412);}
-        return Results.Ok(ToModeDto(rec));
+        var el = await JsonSerializer.DeserializeAsync<JsonElement>(req.Body, cancellationToken: ct);
+        var result = await topology.UpsertDraftAsync(id, el, IfMatch(req), ct);
+        if (!result.Ok) return TopologyFailure(result);
+        if (result.Revision is { } rev) SetEtag(response, rev);
+        return Results.Ok(result.Mode);
     }
-    static async Task UpsertModeTopology(AgentConfigurationDbContext db, AgentModeRecord mode, JsonElement el, Guid t, Guid w, CancellationToken ct)
+
+    static async Task<IResult> CloneMode(Guid id, HttpRequest req, HttpResponse response, IAgentTopologyService topology, CancellationToken ct)
     {
-        if(el.TryGetProperty("nodes", out var nodes) && nodes.ValueKind==JsonValueKind.Array)
+        JsonElement el;
+        using (var reader = new StreamReader(req.Body))
         {
-            foreach(var n in nodes.EnumerateArray())
+            var body = await reader.ReadToEndAsync(ct);
+            if (string.IsNullOrWhiteSpace(body))
             {
-                var key=n.TryGetProperty("node_key", out var k)? k.GetString(): n.TryGetProperty("id",out var k2)? k2.GetString(): Guid.NewGuid().ToString("N");
-                var agentId=n.TryGetProperty("agent_definition_id",out var aid)? Guid.TryParse(aid.GetString(), out var g)? g: Guid.Empty : Guid.Empty;
-                if(agentId==Guid.Empty && n.TryGetProperty("agent_id",out var aid2)) Guid.TryParse(aid2.GetString(), out agentId);
-                var layer=n.TryGetProperty("layer",out var l)? l.GetString()??"operation": "operation";
-                if(layer!="operation" && layer!="execution") throw new ArgumentException("Mode node layer must be operation or execution");
-                var existing=await db.ModeNodes.FirstOrDefaultAsync(x=>x.ModeId==mode.Id && x.NodeKey==key && x.TenantId==t && x.WorkspaceId==w, ct);
-                if(existing is null){
-                    var modelOverride = n.TryGetProperty("model_strategy_override", out var overrideValue) ? overrideValue.GetRawText() : null;
-                    if (modelOverride is not null && ValidateModelStrategy(modelOverride) is { } error) throw new ArgumentException(error);
-                    db.ModeNodes.Add(new ModeNodeRecord{ Id=Guid.NewGuid(), TenantId=t, WorkspaceId=w, ModeId=mode.Id, NodeKey=key!, AgentDefinitionId=agentId, Layer=layer, Label=n.TryGetProperty("label",out var lab)?lab.GetString():null, PositionJson=n.TryGetProperty("position",out var pos)?pos.GetRawText(): n.TryGetProperty("position_json",out var pj)?pj.GetRawText():null, ConfigJson=n.TryGetProperty("config",out var cfg)?cfg.GetRawText():null, ModelStrategyOverrideJson=modelOverride, Status="draft", Revision=1, CreatedAt=DateTimeOffset.UtcNow, UpdatedAt=DateTimeOffset.UtcNow});
-                } else {
-                    if(n.TryGetProperty("agent_definition_id",out var aid3) && Guid.TryParse(aid3.GetString(),out var g3)) existing.AgentDefinitionId=g3;
-                    if(n.TryGetProperty("layer",out var l2)) existing.Layer=l2.GetString()??existing.Layer;
-                    if(n.TryGetProperty("label",out var lab2)) existing.Label=lab2.GetString();
-                    if(n.TryGetProperty("position",out var pos2)) existing.PositionJson=pos2.GetRawText();
-                    if(n.TryGetProperty("config",out var cfg2)) existing.ConfigJson=cfg2.GetRawText();
-                    if(n.TryGetProperty("model_strategy_override",out var overrideValue)) { var error=ValidateModelStrategy(overrideValue.GetRawText()); if(error is not null) throw new ArgumentException(error); existing.ModelStrategyOverrideJson=overrideValue.ValueKind==JsonValueKind.Null?null:overrideValue.GetRawText(); }
-                    existing.UpdatedAt=DateTimeOffset.UtcNow; existing.Revision++;
-                }
+                el = JsonSerializer.SerializeToElement(new { });
+            }
+            else
+            {
+                try { el = JsonSerializer.Deserialize<JsonElement>(body); }
+                catch (JsonException) { return Results.BadRequest(new { code = AgentTopologyCodes.InvalidRequest, message = "Body must be valid JSON." }); }
             }
         }
-        if(el.TryGetProperty("edges", out var edges) && edges.ValueKind==JsonValueKind.Array)
-        {
-            foreach(var e in edges.EnumerateArray())
-            {
-                var key=e.TryGetProperty("edge_key",out var k)? k.GetString(): Guid.NewGuid().ToString("N");
-                var src=e.TryGetProperty("source_node_key",out var s)? s.GetString(): e.TryGetProperty("source",out var s2)? s2.GetString(): null;
-                var tgt=e.TryGetProperty("target_node_key",out var t2)? t2.GetString(): e.TryGetProperty("target",out var t3)? t3.GetString(): null;
-                if(string.IsNullOrWhiteSpace(src) || string.IsNullOrWhiteSpace(tgt)) continue;
-                var existing=await db.ModeEdges.FirstOrDefaultAsync(x=>x.ModeId==mode.Id && x.EdgeKey==key && x.TenantId==t && x.WorkspaceId==w, ct);
-                if(existing is null) db.ModeEdges.Add(new ModeEdgeRecord{ Id=Guid.NewGuid(), TenantId=t, WorkspaceId=w, ModeId=mode.Id, EdgeKey=key!, SourceNodeKey=src!, TargetNodeKey=tgt!, ConditionJson=e.TryGetProperty("condition",out var cond)?cond.GetRawText():null, Status="draft", Revision=1, CreatedAt=DateTimeOffset.UtcNow, UpdatedAt=DateTimeOffset.UtcNow});
-                else { existing.SourceNodeKey=src!; existing.TargetNodeKey=tgt!; existing.UpdatedAt=DateTimeOffset.UtcNow; existing.Revision++; }
-            }
-        }
-        if(el.TryGetProperty("canvas_layout", out var layout) || el.TryGetProperty("layout", out layout))
-        {
-            var existing=await db.CanvasLayouts.FirstOrDefaultAsync(x=>x.ModeId==mode.Id && x.TenantId==t && x.WorkspaceId==w, ct);
-            var json=layout.GetRawText();
-            if(existing is null) db.CanvasLayouts.Add(new CanvasLayoutRecord{ Id=Guid.NewGuid(), TenantId=t, WorkspaceId=w, ModeId=mode.Id, LayoutJson=json, Status="draft", Revision=1, CreatedAt=DateTimeOffset.UtcNow, UpdatedAt=DateTimeOffset.UtcNow});
-            else { existing.LayoutJson=json; existing.UpdatedAt=DateTimeOffset.UtcNow; existing.Revision++; }
-        }
+        var result = await topology.CloneDraftAsync(id, el, ct);
+        if (!result.Ok) return TopologyFailure(result);
+        if (result.Revision is { } rev) SetEtag(response, rev);
+        return Results.Created($"/api/v1/agent-modes/{result.ModeId}", result.Mode);
     }
-    static async Task<IResult> PublishMode(Guid id, HttpRequest req, IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, IAgentPackService packs, CancellationToken ct)
+
+    static async Task<IResult> DeleteMode(Guid id, HttpRequest req, IAgentTopologyService topology, CancellationToken ct)
     {
-        var exp=IfMatch(req); var (t,w,p)=Ctx(a); await using var db=await f.CreateDbContextAsync(ct);
-        var rec=await db.AgentModes.FirstOrDefaultAsync(x=>x.Id==id && x.TenantId==t && x.WorkspaceId==w, ct);
-        if(rec is null) return Results.NotFound(new{code="not_found"});
-        if (await packs.FindManagedResourceAsync("mode", id, ct) is { } managed) return ManagedReadOnly(managed);
-        if(exp>=0 && rec.Revision!=exp) return Results.Json(new{code="conflict",message="Revision conflict"},statusCode:412);
-        var nodes=await db.ModeNodes.Where(x=>x.ModeId==id && x.TenantId==t && x.WorkspaceId==w).ToListAsync(ct);
-        var edges=await db.ModeEdges.Where(x=>x.ModeId==id && x.TenantId==t && x.WorkspaceId==w).ToListAsync(ct);
-        // dual-lane validation
-        var agentDefinitions = await db.AgentDefinitions.AsNoTracking().Where(x => nodes.Select(n => n.AgentDefinitionId).Contains(x.Id) && x.TenantId == t && x.WorkspaceId == w).ToDictionaryAsync(x => x.Id, ct);
-        var opCount=nodes.Count(n=>n.Layer=="operation" && agentDefinitions.TryGetValue(n.AgentDefinitionId, out var definition) && definition.Slug=="meeting");
-        var exCount=nodes.Count(n=>n.Layer=="execution");
-        if(opCount==0) return Results.BadRequest(new{code="invalid_request",message="Mode must have at least one operation agent (meeting)"});
-        if(exCount==0) return Results.BadRequest(new{code="invalid_request",message="Mode must have at least one execution agent"});
-        // cross-layer reuse warning
-        var byAgent=nodes.GroupBy(n=>n.AgentDefinitionId).Where(g=>g.Select(x=>x.Layer).Distinct().Count()>1).Select(g=>g.Key).ToArray();
-        var warnings = new List<object>();
-        if(byAgent.Length>0) warnings.Add(new{ code="CROSS_LAYER_REUSE", message="Same agent reused across operation and execution", agent_ids=byAgent });
-        // Freeze exact AgentVersion/PromptVersion bindings. Runtime consumes only this snapshot.
-        var frozenNodes = new List<object>();
-        foreach(var node in nodes.OrderBy(n => n.NodeKey, StringComparer.Ordinal))
-        {
-            if (!agentDefinitions.TryGetValue(node.AgentDefinitionId, out var agentDef) || agentDef.Status != "published")
-                return Results.BadRequest(new{code="invalid_request",message=$"Node {node.NodeKey} must reference a published agent."});
-            var agentVersion = await db.AgentVersions.AsNoTracking().Where(x => x.AgentDefinitionId == agentDef.Id && x.Status == "published").OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
-            if (agentVersion is null || string.IsNullOrWhiteSpace(agentVersion.ContentHash))
-                return Results.BadRequest(new{code="invalid_request",message=$"Node {node.NodeKey} has no published immutable AgentVersion."});
-            var agentTools = ParseTools(agentDef.ToolScopeJson);
-            var modeTools = ParseTools(node.ConfigJson);
-            HashSet<string> effective;
-            if (agentTools.Contains("*")) effective = modeTools.Count>0 ? new HashSet<string>(modeTools, StringComparer.OrdinalIgnoreCase) : new HashSet<string>(StringComparer.OrdinalIgnoreCase){ "*"};
-            else if (modeTools.Count==0) effective = new HashSet<string>(agentTools, StringComparer.OrdinalIgnoreCase);
-            else effective = new HashSet<string>(agentTools.Intersect(modeTools, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
-            if (effective.Count==0)
-                warnings.Add(new{ code="EMPTY_EFFECTIVE_TOOLS", message=$"Node {node.NodeKey} has no effective tools after intersection", node_key=node.NodeKey, agent_id=node.AgentDefinitionId });
-            PromptVersionRecord? promptVersion = null;
-            if (agentDef.BasePromptPipelineId is { } promptPipelineId)
-                promptVersion = await db.PromptVersions.AsNoTracking().Where(x => x.PromptPipelineId == promptPipelineId && x.Status == "published").OrderByDescending(x => x.Version).FirstOrDefaultAsync(ct);
-            JsonElement config;
-            try { config = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(node.ConfigJson) ? "{}" : node.ConfigJson); }
-            catch { return Results.BadRequest(new{code="invalid_request",message=$"Node {node.NodeKey} config is invalid JSON."}); }
-            JsonElement? modelStrategyOverride = null;
-            if (!string.IsNullOrWhiteSpace(node.ModelStrategyOverrideJson))
-            {
-                var strategyError = ValidateModelStrategy(node.ModelStrategyOverrideJson);
-                if (strategyError is not null) return Results.BadRequest(new{code="invalid_request",message=$"Node {node.NodeKey}: {strategyError}"});
-                modelStrategyOverride = JsonSerializer.Deserialize<JsonElement>(node.ModelStrategyOverrideJson);
-            }
-            frozenNodes.Add(new
-            {
-                node_key = node.NodeKey,
-                agent_definition_id = agentDef.Id,
-                agent_version_id = agentVersion.Id,
-                agent_version_hash = agentVersion.ContentHash,
-                layer = node.Layer,
-                label = node.Label,
-                config,
-                model_strategy_override = modelStrategyOverride,
-                model_strategy_source = modelStrategyOverride is null ? "agent_version" : "mode_node_override",
-                effective_tools = effective.OrderBy(value => value, StringComparer.Ordinal).ToArray(),
-                prompt_pipeline_id = agentDef.BasePromptPipelineId,
-                prompt_version_id = promptVersion?.Id,
-                prompt_version_hash = promptVersion?.ContentHash
-            });
-        }
-        string? warning=null;
-        if(warnings.Count>0) warning=JsonSerializer.Serialize(warnings);
-        var frozenEdges = edges.OrderBy(e => e.EdgeKey, StringComparer.Ordinal).Select(e => new
-        {
-            edge_key = e.EdgeKey,
-            source_node_key = e.SourceNodeKey,
-            target_node_key = e.TargetNodeKey,
-            condition = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(e.ConditionJson) ? "{}" : e.ConditionJson)
-        }).ToArray();
-        var layouts = await db.CanvasLayouts.AsNoTracking().Where(x => x.ModeId == id && x.TenantId == t && x.WorkspaceId == w && x.Status == "draft").ToListAsync(ct);
-        var layout = layouts.OrderByDescending(x => x.UpdatedAt).FirstOrDefault();
-        var canvasLayout = JsonSerializer.Deserialize<JsonElement>(layout?.LayoutJson ?? "{}");
-        var snapshotObject = new Dictionary<string, object?>
-        {
-            ["schema"] = "tinadec.mode_version/v1",
-            ["mode"] = new { id = rec.Id, slug = rec.Slug, display_name = rec.DisplayName },
-            ["nodes"] = frozenNodes,
-            ["edges"] = frozenEdges,
-            ["canvas_layout"] = canvasLayout
-        };
-        if (rec.RuntimePolicyJson is not null)
-            snapshotObject["runtime_policy"] = JsonSerializer.Deserialize<JsonElement>(rec.RuntimePolicyJson);
-        var snapshot=JsonSerializer.Serialize(snapshotObject);
-        var hash=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(snapshot))).ToLowerInvariant();
-        var ver=(await db.ModeVersions.Where(x=>x.AgentModeId==id).MaxAsync(x=>(int?)x.Version, ct)??0)+1;
-        db.ModeVersions.Add(new ModeVersionRecord{ Id=Guid.NewGuid(), TenantId=t, WorkspaceId=w, AgentModeId=id, Version=ver, SnapshotJson=snapshot, TopologyHash=hash, WarningJson=warning, Status="published", Revision=1, CreatedAt=DateTimeOffset.UtcNow, CreatedByPrincipalId=p});
-        rec.Version=ver; rec.Revision++; rec.UpdatedAt=DateTimeOffset.UtcNow; rec.Status="published";
-        await db.SaveChangesAsync(ct);
-        return Results.Ok(new{ id=rec.Id, version=ver, revision=rec.Revision, topology_hash=hash, warning= warning!=null? JsonSerializer.Deserialize<JsonElement>(warning): (JsonElement?)null });
+        var result = await topology.DeleteDraftAsync(id, IfMatch(req), ct);
+        if (!result.Ok) return TopologyFailure(result);
+        return Results.Ok(new { id = result.ModeId, deleted = true });
     }
+
+    static async Task<IResult> PublishMode(Guid id, HttpRequest req, IAgentTopologyService topology, CancellationToken ct)
+    {
+        var result = await topology.PublishAsync(id, IfMatch(req), ct);
+        if (!result.Ok) return TopologyFailure(result);
+        var warnings = JsonSerializer.SerializeToElement(result.Warnings);
+        return Results.Ok(new
+        {
+            id = result.ModeId,
+            version = result.Version,
+            revision = result.Revision,
+            topology_hash = result.TopologyHash,
+            // `warning` is the historical field name; `warnings` is the same array under
+            // the name the tools and new clients read.
+            warning = result.Warnings.Count > 0 ? (JsonElement?)warnings : null,
+            warnings
+        });
+    }
+
     static async Task<IResult> ArchiveMode(Guid id, HttpRequest req, IDbContextFactory<AgentConfigurationDbContext> f, ITenantContextAccessor a, IAgentPackService packs, CancellationToken ct)
     {
         var exp=IfMatch(req); var (t,w,_)=Ctx(a); await using var db=await f.CreateDbContextAsync(ct);
@@ -1058,30 +1049,6 @@ static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfiguration
         }
     }
 
-    static HashSet<string> ParseTools(string? json)
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(json)) return set;
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var el in root.EnumerateArray()) if (el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString())) set.Add(el.GetString()!.Trim());
-            }
-            else if (root.ValueKind == JsonValueKind.Object)
-            {
-                if (root.TryGetProperty("allowed_tools", out var at) && at.ValueKind == JsonValueKind.Array) foreach (var el in at.EnumerateArray()) if (el.ValueKind == JsonValueKind.String) set.Add(el.GetString()!.Trim());
-                if (root.TryGetProperty("tool_enabled", out var te) && te.ValueKind == JsonValueKind.Array) foreach (var el in te.EnumerateArray()) if (el.ValueKind == JsonValueKind.String) set.Add(el.GetString()!.Trim());
-                if (root.TryGetProperty("tools", out var ts) && ts.ValueKind == JsonValueKind.Array) foreach (var el in ts.EnumerateArray()) if (el.ValueKind == JsonValueKind.String) set.Add(el.GetString()!.Trim());
-                // if object itself is like {"*"} handled above array case
-            }
-        }
-        catch { }
-        return set;
-    }
-
     static string? ValidatePromptGraph(string graphJson)
     {
         try
@@ -1089,7 +1056,7 @@ static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfiguration
             using var doc = JsonDocument.Parse(graphJson);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return "graph must be object";
-            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "template", "variable", "condition", "stage", "stage_select", "read_only_retrieval", "retrieval", "memory", "budget", "assemble", "context_trim" };
+            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "template", "variable", "condition", "stage", "stage_select", "read_only_retrieval", "retrieval", "memory", "budget", "assemble", "context_trim", "fragment_ref", "workspace_rules", "skills_index" };
             var nodes = new List<JsonElement>();
             if (root.TryGetProperty("nodes", out var n) && n.ValueKind == JsonValueKind.Array) nodes.AddRange(n.EnumerateArray());
             else if (root.TryGetProperty("prompt_nodes", out var pn) && pn.ValueKind == JsonValueKind.Array) nodes.AddRange(pn.EnumerateArray());
@@ -1137,7 +1104,68 @@ static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfiguration
         catch (Exception ex) { return "graph invalid: " + ex.Message; }
     }
 
-    static object ToAgentDto(AgentDefinitionRecord r) => new{ id=r.Id, slug=r.Slug, display_name=r.DisplayName, layer=r.Layer, role=r.Role, source_kind=r.SourceKind, source_key=r.SourceKey, managed=r.Managed, writable=!r.Managed && r.Status!="archived", capabilities= r.CapabilitiesJson!=null? JsonSerializer.Deserialize<JsonElement>(r.CapabilitiesJson): (JsonElement?)null, model_strategy= r.ModelStrategyJson!=null? JsonSerializer.Deserialize<JsonElement>(r.ModelStrategyJson): (JsonElement?)null, tool_scope= r.ToolScopeJson!=null? JsonSerializer.Deserialize<JsonElement>(r.ToolScopeJson): (JsonElement?)null, system_prompt=r.SystemPrompt, description=r.Description, enabled=r.Enabled, status=r.Status, revision=r.Revision, version=r.Version, created_at=r.CreatedAt, updated_at=r.UpdatedAt, archived_at=r.ArchivedAt };
+    static object ToAgentDto(AgentDefinitionRecord r) => new{ id=r.Id, slug=r.Slug, display_name=r.DisplayName, i18n=i18nElement(r.I18nJson), layer=r.Layer, role=r.Role, source_kind=r.SourceKind, source_key=r.SourceKey, provenance=i18nElement(r.ProvenanceJson), base_prompt_pipeline_id=r.BasePromptPipelineId, managed=r.Managed, writable=!r.Managed && r.Status!="archived", capabilities= r.CapabilitiesJson!=null? JsonSerializer.Deserialize<JsonElement>(r.CapabilitiesJson): (JsonElement?)null, model_strategy= r.ModelStrategyJson!=null? JsonSerializer.Deserialize<JsonElement>(r.ModelStrategyJson): (JsonElement?)null, tool_scope= r.ToolScopeJson!=null? JsonSerializer.Deserialize<JsonElement>(r.ToolScopeJson): (JsonElement?)null, system_prompt=r.SystemPrompt, description=r.Description, enabled=r.Enabled, status=r.Status, revision=r.Revision, version=r.Version, created_at=r.CreatedAt, updated_at=r.UpdatedAt, archived_at=r.ArchivedAt };
+
+    static bool TryParseOptionalGuid(JsonElement root, string property, out Guid? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (!root.TryGetProperty(property, out var el) || el.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return true;
+        if (el.ValueKind != JsonValueKind.String)
+        {
+            error = $"{property} must be a GUID string or null.";
+            return false;
+        }
+        var text = el.GetString();
+        if (string.IsNullOrWhiteSpace(text))
+            return true;
+        if (Guid.TryParse(text, out var parsed) && parsed != Guid.Empty)
+        {
+            value = parsed;
+            return true;
+        }
+        error = $"{property} must be a valid non-empty GUID or null.";
+        return false;
+    }
+
+    static string? SnapshotString(string? snapshotJson, string property)
+    {
+        if (string.IsNullOrWhiteSpace(snapshotJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(snapshotJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(property, out var val)
+                && val.ValueKind == JsonValueKind.String
+                ? val.GetString()
+                : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    static JsonElement? SnapshotElement(string? snapshotJson, string property)
+    {
+        if (string.IsNullOrWhiteSpace(snapshotJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(snapshotJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(property, out var val)
+                && val.ValueKind != JsonValueKind.Null
+                ? val.Clone()
+                : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    static JsonElement? i18nElement(string? json) =>
+        string.IsNullOrWhiteSpace(json) ? null : JsonSerializer.Deserialize<JsonElement>(json);
+
+    static IReadOnlyDictionary<string, AgentPackI18nDto>? i18nMap(string? json) =>
+        string.IsNullOrWhiteSpace(json)
+            ? null
+            : JsonSerializer.Deserialize<Dictionary<string, AgentPackI18nDto>>(json);
 
     static ModelInvocationDto ToInvocationDto(ModelInvocationRecord value) => new()
     {
@@ -1155,19 +1183,24 @@ static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfiguration
         Guid? latestPublishedVersionId = null,
         int? latestVersion = null,
         string? packId = null,
-        string? packStatus = null) => new
+        string? packStatus = null,
+        string? latestSnapshotJson = null) => new
     {
         id = r.Id,
         slug = r.Slug,
         display_name = r.DisplayName,
         description = r.Description,
+        instructions = r.Instructions ?? SnapshotString(latestSnapshotJson, "instructions"),
+        i18n = i18nElement(r.I18nJson),
         status = r.Status,
         revision = r.Revision,
         version = r.Version,
         created_at = r.CreatedAt,
         updated_at = r.UpdatedAt,
         archived_at = r.ArchivedAt,
-        runtime_policy = r.RuntimePolicyJson is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(r.RuntimePolicyJson),
+        runtime_policy = r.RuntimePolicyJson is null ? SnapshotElement(latestSnapshotJson, "runtime_policy") : JsonSerializer.Deserialize<JsonElement>(r.RuntimePolicyJson),
+        orchestration_tier = r.OrchestrationTier ?? SnapshotString(latestSnapshotJson, "orchestration_tier"),
+        default_options = r.DefaultOptionsJson is null ? SnapshotElement(latestSnapshotJson, "default_options") : JsonSerializer.Deserialize<JsonElement>(r.DefaultOptionsJson),
         latest_published_mode_version_id = latestPublishedVersionId,
         // Provenance: the UI groups the directory by pack and offers per-pack
         // actions (disable/uninstall). Null for user-authored rows.
@@ -1176,29 +1209,27 @@ static async Task<IResult> GetMode(Guid id, IDbContextFactory<AgentConfiguration
         pack_disabled = string.Equals(packStatus, "disabled", StringComparison.Ordinal)
     };
 
+    /// <summary>
+    /// One mapping from a topology outcome to HTTP. The service owns the status and
+    /// the stable code; the endpoint never re-derives either.
+    /// </summary>
+    static IResult TopologyFailure(AgentTopologyResult result)
+    {
+        object Body() => result.Diagnostics.Count == 0
+            ? (object)new { code = result.Code ?? AgentTopologyCodes.InvalidRequest, message = result.Message }
+            : new { code = result.Code ?? AgentTopologyCodes.InvalidRequest, message = result.Message, diagnostics = result.Diagnostics };
+        return result.StatusCode switch
+        {
+            404 => Results.NotFound(Body()),
+            409 => Results.Conflict(Body()),
+            412 => Results.Json(Body(), statusCode: 412),
+            _ => Results.BadRequest(Body()),
+        };
+    }
+
     static IResult ManagedReadOnly(AgentPackManagedResource managed) => throw new AgentPackDomainException(
         StatusCodes.Status409Conflict,
         "managed_resource_read_only",
         "Pack-managed resource is read-only",
         $"Pack '{managed.PackId}' manages {managed.ResourceKind} '{managed.ResourceKey}' ({managed.LogicalEntityId}). Clone it before customizing.");
-
-    private static (string? Json, string? Error) ParseRuntimePolicy(JsonElement body)
-    {
-        if (!body.TryGetProperty("runtime_policy", out var value) || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
-            return (null, null);
-        if (value.ValueKind != JsonValueKind.Object)
-            return (null, "runtime_policy must be an object or null.");
-        try
-        {
-            var policy = value.Deserialize<CorrectionRuntimePolicyDto>();
-            var error = CorrectionRuntimePolicy.Validate(policy);
-            return error is null && policy is not null
-                ? (JsonSerializer.Serialize(policy), null)
-                : (null, error ?? "runtime_policy is invalid.");
-        }
-        catch (JsonException)
-        {
-            return (null, "runtime_policy is invalid.");
-        }
-    }
 }

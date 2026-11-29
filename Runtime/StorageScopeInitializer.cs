@@ -167,7 +167,7 @@ public sealed class StorageScopeInitializer
             else
             {
                 Directory.CreateDirectory(destination);
-                await using var input = File.OpenRead(entry);
+                await using var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 await using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                 await input.CopyToAsync(output, ct).ConfigureAwait(false);
             }
@@ -176,8 +176,6 @@ public sealed class StorageScopeInitializer
 
     private static void EnsureRuntime(IScopeStorageLocations scope)
     {
-        // A package consumer has no Configuration directory next to its binaries; the baseline
-        // it cannot see is the one embedded in TinadecCore.DmaEA.
         ScopeConfigurationInitialization.Ensure(scope, "runtime", AgentRuntimeBaseline.Read);
         // Seeding only covers a scope that has no document yet. An established one keeps the
         // policy it was created with, so the shipped numbers reach it through the idempotent

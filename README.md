@@ -12,7 +12,7 @@
 
 <p align="center">
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green">
-  <img alt=".NET" src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet">
+  <img alt=".NET" src="https://img.shields.io/badge/.NET-11-512BD4?logo=dotnet">
   <img alt="Storage" src="https://img.shields.io/badge/Storage-SQLite%20%2B%20PostgreSQL-336791">
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2ea44f">
 </p>
@@ -25,7 +25,7 @@
 
 ---
 
-TinadecCore is a modular .NET 10 runtime for agent orchestration, state, and tool dispatch. Every public capability of [TinadecOffice](https://github.com/Tinadec/TinadecOffice) — the dual-layer orchestration (DmaEA), the durable run engine, the permission and approval machinery, the tool-provider contract — lives here. Office is the UI; Core is the runtime.
+TinadecCore provides Tinadec Harness, a standalone .NET 11 runtime for agent orchestration, state, and tool dispatch. Every public capability of [TinadecOffice](https://github.com/Tinadec/TinadecOffice) — the dual-layer orchestration (DmaEA), the durable run engine, the permission and approval machinery, the tool-provider contract — lives here. Office is the UI; Core is the runtime.
 
 We publish it under the MIT license so you can embed it, modify it, and build your own agent system on top of it without asking permission.
 
@@ -70,8 +70,8 @@ The public surface is four packages:
 | `TinadecCore.AspNetCore` | Mountable ASP.NET Core HTTP layer (`AddTinadecCoreHttp()` / `MapTinadecCore()`) for any host |
 
 ```bash
-dotnet add package TinadecCore.Runtime
-dotnet add package TinadecCore.AspNetCore
+dotnet add package TinadecCore.Runtime --version 0.1.0-preview.1
+dotnet add package TinadecCore.AspNetCore --version 0.1.0-preview.1
 ```
 
 Everything else in `TinadecCore/` is MIT too, but those are implementation packages: `TinadecCore.Runtime` restores them from the same feed, they are unlisted from search, and they are not a stable API.
@@ -79,11 +79,10 @@ Everything else in `TinadecCore/` is MIT too, but those are implementation packa
 To build and pack from source:
 
 ```powershell
-Remove-Item Env:Version -ErrorAction SilentlyContinue
-dotnet restore TinadecCore.slnx
-dotnet build TinadecCore.slnx --no-restore
-dotnet test TinadecCore.slnx --no-build
-dotnet pack TinadecCore.slnx -c Release --no-restore
+bun scripts/dotnet.mjs restore TinadecCore.slnx
+bun scripts/dotnet.mjs build TinadecCore.slnx --no-restore
+bun scripts/dotnet.mjs test TinadecCore.slnx --no-build
+bun scripts/dotnet.mjs pack TinadecCore.slnx -c Release --no-restore
 ```
 
 Release flow, package boundaries, and standalone API deployment are documented in the [packaging guide](docs/tinadec-core-packaging.zh-CN.md).
@@ -91,7 +90,7 @@ Release flow, package boundaries, and standalone API deployment are documented i
 ## Why this repository exists
 
 - **We MIT-licensed the foundation deliberately.** You can embed TinadecCore in a commercial product, an internal platform, or another open-source project — no strings, no copyleft on the Core. (The products built *on* it have their own licenses; see the [TinadecOffice LICENSE table](https://github.com/Tinadec/TinadecOffice#license).)
-- **TinadecOffice does not keep a private Core fork.** The Office team treats this repository as upstream: every change Office makes to Core comes back here **as a pull request**, reviewed in the open. There is exactly one Core, and it's this one.
+- **One authoritative source.** Changes land in `TinadecOffice/TinadecCore/`. The standalone TinadecCore repository mirrors that tree for distribution.
 - **Your project can do the same thing.** If you build on TinadecCore, you'll eventually need to change it — a new tool authorizer, a storage backend, an orchestration rule. Fork it, make it fit, and when your change would help others, **send it back as a PR to this repository**. Core stays product-neutral and portable; the stuff that's specific to your product stays in your repo.
 - **The loop is the product.** Office feeds Core; external users feed Core; Core ships back improved frameworks for everyone. That loop is why the repo exists.
 

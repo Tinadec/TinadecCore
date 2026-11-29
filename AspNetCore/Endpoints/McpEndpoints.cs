@@ -33,21 +33,133 @@ public static class McpEndpoints
     public static IEndpointRouteBuilder MapMcpEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/v1/mcp/servers", async (
+            Guid? project_id,
             IToolProvider provider,
             IConfiguration configuration,
             IToolConfigurationResolver settings,
             CancellationToken ct) =>
-            await ReadInventoryAsync(provider, configuration, settings, includeSchema: false, ct).ConfigureAwait(false))
+            await ReadInventoryAsync(provider, configuration, settings, includeSchema: false, project_id, ct).ConfigureAwait(false))
             .Produces<McpInventoryDto>(StatusCodes.Status200OK);
+
+        app.MapGet("/api/v1/mcp/servers/configured", (
+            Guid? project_id,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+            mcpService.ListConfiguredAsync(project_id, ct))
+            .Produces<IReadOnlyList<McpResourceDto>>(StatusCodes.Status200OK);
+
+        app.MapPost("/api/v1/mcp/servers", async (
+            McpResourceWriteDto input,
+            HttpRequest request,
+            HttpResponse response,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+        {
+            var expected = OptionalRevision(request) ?? 0;
+            if (expected != 0)
+                throw new ToolSettingsException("revision_conflict", "A new MCP resource requires revision zero.", 412);
+            var created = await mcpService.CreateAsync(input, 0, ct).ConfigureAwait(false);
+            response.Headers.ETag = $"\"{created.Revision}\"";
+            return Results.Ok(created);
+        })
+            .Produces<McpResourceDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
+
+        app.MapPost("/api/v1/mcp/servers/import-json", async (
+            McpImportJsonRequestDto input,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+            Results.Ok(await mcpService.ImportJsonAsync(input, ct).ConfigureAwait(false)))
+            .Produces<McpImportJsonResultDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest);
+
+        app.MapGet("/api/v1/mcp/servers/export", async (
+            Guid? project_id,
+            string? format,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+            Results.Ok(await mcpService.ExportAsync(project_id, format ?? "json", ct).ConfigureAwait(false)))
+            .Produces<McpExportResultDto>(StatusCodes.Status200OK);
+
+        app.MapGet("/api/v1/tools/mcp/servers/export", async (
+            Guid? project_id,
+            string? format,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+            Results.Ok(await mcpService.ExportAsync(project_id, format ?? "json", ct).ConfigureAwait(false)))
+            .Produces<McpExportResultDto>(StatusCodes.Status200OK);
+
+        app.MapPut("/api/v1/mcp/servers/{serverId}", async (
+            string serverId,
+            McpResourceWriteDto input,
+            HttpRequest request,
+            HttpResponse response,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+        {
+            var updated = await mcpService.UpdateAsync(serverId, input, OptionalRevision(request), ct).ConfigureAwait(false);
+            response.Headers.ETag = $"\"{updated.Revision}\"";
+            return Results.Ok(updated);
+        })
+            .Produces<McpResourceDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
+
+        app.MapPatch("/api/v1/mcp/servers/{serverId}/enabled", async (
+            string serverId,
+            McpServerEnabledRequestDto input,
+            HttpRequest request,
+            HttpResponse response,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+        {
+            if (input.Enabled is not { } enabled)
+                throw new ToolSettingsException("invalid_request", "enabled (true/false) is required.");
+            var updated = await mcpService.SetEnabledAsync(serverId, enabled, input.ProjectId, OptionalRevision(request), ct).ConfigureAwait(false);
+            response.Headers.ETag = $"\"{updated.Revision}\"";
+            return Results.Ok(updated);
+        })
+            .Produces<McpResourceDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
+
+        app.MapPost("/api/v1/mcp/servers/{serverId}/test", async (
+            string serverId,
+            Guid? project_id,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+            Results.Ok(await mcpService.TestAsync(serverId, project_id, ct).ConfigureAwait(false)))
+            .Produces<McpServerTestResultDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        app.MapDelete("/api/v1/mcp/servers/{serverId}", async (
+            string serverId,
+            Guid? project_id,
+            HttpRequest request,
+            IMcpServerService mcpService,
+            CancellationToken ct) =>
+        {
+            await mcpService.DeleteAsync(serverId, project_id, OptionalRevision(request), ct).ConfigureAwait(false);
+            return Results.NoContent();
+        })
+            .Produces(StatusCodes.Status204NoContent)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         app.MapGet("/api/v1/mcp/servers/{serverId}/tools", async (
             string serverId,
+            Guid? project_id,
             IToolProvider provider,
             IConfiguration configuration,
             IToolConfigurationResolver settings,
             CancellationToken ct) =>
         {
-            var inventory = await ReadInventoryAsync(provider, configuration, settings, includeSchema: true, ct)
+            var inventory = await ReadInventoryAsync(provider, configuration, settings, includeSchema: true, project_id, ct)
                 .ConfigureAwait(false);
 
             if (inventory.Source != McpReadSource.Provider)
@@ -91,6 +203,7 @@ public static class McpEndpoints
         IConfiguration configuration,
         IToolConfigurationResolver settings,
         bool includeSchema,
+        Guid? projectId,
         CancellationToken cancellationToken)
     {
         var workspaceRoot = configuration["TinadecTools:DefaultWorkspaceRoot"];
@@ -104,7 +217,7 @@ public static class McpEndpoints
                 workspaceRoot,
                 new ToolWireRequestDto
                 {
-                    ExecutionContext = await settings.MaterializeForCallAsync(await settings.ResolveAsync(null, null, cancellationToken), ["mcp_list"], cancellationToken),
+                    ExecutionContext = await settings.MaterializeForCallAsync(await settings.ResolveAsync(projectId, null, cancellationToken), ["mcp_list"], cancellationToken),
                     ToolId = McpInventoryToolId,
                     // No run owns an inventory read; the provider only echoes this back on
                     // wire events, and a listing call produces none.
@@ -202,6 +315,15 @@ public static class McpEndpoints
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
+
+    private static long? OptionalRevision(HttpRequest request)
+    {
+        var raw = request.Headers.IfMatch.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (!long.TryParse(raw.Trim('"'), out var revision) || revision < 0)
+            throw new ToolSettingsException("invalid_precondition", "If-Match must contain a quoted non-negative revision.");
+        return revision;
+    }
 
     private static McpInventoryDto Unavailable(string workspaceRoot, string reason) => new()
     {

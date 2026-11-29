@@ -1,8 +1,7 @@
 # TinadecCore
 
 TinadecCore is the open, MIT-licensed agent-governance and collaboration runtime behind
-[TinadecOffice](https://github.com/Tinadec/TinadecOffice). It is a modular .NET 10
-framework for building production-grade multi-agent systems: durable runs that pause,
+[TinadecOffice](https://github.com/Tinadec/TinadecOffice). Its independent .NET 11 engine, Tinadec Harness, is designed for building production-grade multi-agent systems: durable runs that pause,
 resume, cancel and recover, permission-scoped tools, auditable approvals, and
 provider-neutral model routing.
 
@@ -10,14 +9,14 @@ provider-neutral model routing.
 
 ## Requirements
 
-- .NET 10 (`net10.0`)
+- .NET 11 (`net11.0`)
 - SQLite works out of the box; PostgreSQL is optional
 
 ## Install
 
 ```bash
-dotnet add package TinadecCore.Runtime
-dotnet add package TinadecCore.AspNetCore
+dotnet add package TinadecCore.Runtime --version 0.1.0-preview.1
+dotnet add package TinadecCore.AspNetCore --version 0.1.0-preview.1
 ```
 
 `TinadecCore.Contracts` and `TinadecCore.Abstractions` are pulled in transitively.

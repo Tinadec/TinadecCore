@@ -70,6 +70,8 @@ public sealed class MemoryDbContext : DbContext
             entity.Property(x => x.ModeVersionId).HasColumnName("mode_version_id");
             entity.Property(x => x.ViewMode).HasColumnName("view_mode").HasMaxLength(16);
             entity.Property(x => x.PermissionMode).HasMaxLength(32);
+            entity.Property(x => x.Origin).HasColumnName("origin").HasMaxLength(64);
+            entity.Property(x => x.BoardTaskId).HasColumnName("board_task_id");
             entity.Property(x => x.SettingsRevision).IsConcurrencyToken();
             entity.Property(x => x.MeetingModelOverrideProviderInstanceId).HasColumnName("meeting_model_override_provider_instance_id");
             entity.Property(x => x.MeetingModelOverrideModel).HasColumnName("meeting_model_override_model");
@@ -100,8 +102,11 @@ public sealed class MemoryDbContext : DbContext
             entity.Property(x => x.FileName).HasMaxLength(512).IsRequired();
             entity.Property(x => x.MediaType).HasMaxLength(256).IsRequired();
             entity.Property(x => x.ContentReference).HasMaxLength(1024).IsRequired(); entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Origin).HasMaxLength(32).IsRequired().HasDefaultValue("composer");
+            entity.Property(x => x.SourcePath).HasMaxLength(4096);
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.SessionId, x.CreatedAt });
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.MessageId });
+            entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.ProjectId, x.CreatedAt });
         });
         modelBuilder.Entity<TurnRecord>(entity =>
         {
@@ -129,12 +134,15 @@ public sealed class MemoryDbContext : DbContext
             entity.ToTable("memory_candidates"); entity.HasKey(x => x.Id);
             entity.Property(x => x.Scope).HasMaxLength(32).IsRequired(); entity.Property(x => x.Kind).HasMaxLength(64).IsRequired(); entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.ContentReference).HasMaxLength(1024).IsRequired(); entity.Property(x => x.ContentHash).HasMaxLength(128).IsRequired();
+            entity.Property(x => x.Applicability).HasMaxLength(1024); entity.Property(x => x.ExpiryCondition).HasMaxLength(1024);
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.Status, x.CreatedAt });
         });
         modelBuilder.Entity<MemoryItemRecord>(entity =>
         {
             entity.ToTable("memory_items"); entity.HasKey(x => x.Id);
             entity.Property(x => x.Scope).HasMaxLength(32).IsRequired(); entity.Property(x => x.Kind).HasMaxLength(64).IsRequired(); entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
+            entity.Property(x => x.Applicability).HasMaxLength(1024); entity.Property(x => x.ExpiryCondition).HasMaxLength(1024);
+            entity.Property(x => x.RevocationReason).HasMaxLength(1024);
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.ProjectId, x.Scope, x.Status });
         });
         modelBuilder.Entity<MemoryVersionRecord>(entity =>
@@ -172,6 +180,8 @@ public sealed class SessionRecord
     // Immutable presentation family. Existing database rows are null (= flat).
     public string? ViewMode { get; set; }
     public string? PermissionMode { get; set; }
+    public string? Origin { get; set; }
+    public Guid? BoardTaskId { get; set; }
     public string? SpaceOptionsJson { get; set; }
     public long SettingsRevision { get; set; }
     public Guid Id { get; set; }
@@ -249,6 +259,13 @@ public sealed class MessageAttachmentRecord
     public string ContentReference { get; set; } = string.Empty;
     public string ContentHash { get; set; } = string.Empty;
     public long ContentLength { get; set; }
+    /// <summary><c>composer</c> for a normal attachment, <c>workspace</c> when the UI also names an authorized source.</summary>
+    public string Origin { get; set; } = "composer";
+    public Guid? ProjectId { get; set; }
+    public string? SourcePath { get; set; }
+    public bool DeliveredToModel { get; set; }
+    public Guid? DeliveredRunId { get; set; }
+    public DateTimeOffset? DeliveredAt { get; set; }
     public Guid CreatedByPrincipalId { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? BoundAt { get; set; }
@@ -256,6 +273,6 @@ public sealed class MessageAttachmentRecord
 public sealed class TurnRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid SessionId { get; set; } public Guid UserMessageId { get; set; } public Guid? AssistantMessageId { get; set; } public Guid? RunId { get; set; } public string Kind { get; set; } = "new_task"; public string Status { get; set; } = "accepted"; public long BaseContextRevision { get; set; } public long ResultContextRevision { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } public DateTimeOffset? CompletedAt { get; set; } }
 public sealed class ContextSnapshotRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid SessionId { get; set; } public Guid? RunId { get; set; } public long Revision { get; set; } public string ContentReference { get; set; } = string.Empty; public string ContentHash { get; set; } = string.Empty; public long ContentLength { get; set; } public DateTimeOffset CreatedAt { get; set; } }
 public sealed class ContextPatchRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid SessionId { get; set; } public Guid? RunId { get; set; } public Guid? AgentInstanceId { get; set; } public long BaseRevision { get; set; } public long? AppliedRevision { get; set; } public string Status { get; set; } = "pending"; public string ContentReference { get; set; } = string.Empty; public string ContentHash { get; set; } = string.Empty; public long ContentLength { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset? AppliedAt { get; set; } }
-public sealed class MemoryCandidateRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid? ProjectId { get; set; } public Guid? AgentId { get; set; } public Guid SourceRunId { get; set; } public Guid GeneratedByInstanceId { get; set; } public string Scope { get; set; } = "workspace"; public string Kind { get; set; } = "fact"; public string Status { get; set; } = "proposed"; public double Confidence { get; set; } public string ContentReference { get; set; } = string.Empty; public string ContentHash { get; set; } = string.Empty; public long ContentLength { get; set; } public string? DecisionReason { get; set; } public Guid? PromotedMemoryItemId { get; set; } public Guid CreatedByPrincipalId { get; set; } public Guid? DecidedByPrincipalId { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } }
-public sealed class MemoryItemRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid? ProjectId { get; set; } public Guid? PrincipalId { get; set; } public Guid? AgentId { get; set; } public string Scope { get; set; } = "workspace"; public string Kind { get; set; } = "fact"; public string Status { get; set; } = "active"; public int CurrentVersion { get; set; } public Guid CurrentVersionId { get; set; } public Guid CreatedByPrincipalId { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } public DateTimeOffset? RevokedAt { get; set; } public Guid? SupersededById { get; set; } }
+public sealed class MemoryCandidateRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid? ProjectId { get; set; } public Guid? AgentId { get; set; } public Guid SourceRunId { get; set; } public Guid GeneratedByInstanceId { get; set; } public string Scope { get; set; } = "workspace"; public string Kind { get; set; } = "fact"; public string Status { get; set; } = "proposed"; public double Confidence { get; set; } public string ContentReference { get; set; } = string.Empty; public string ContentHash { get; set; } = string.Empty; public long ContentLength { get; set; } public string? DecisionReason { get; set; } public string? Applicability { get; set; } public string? ExpiryCondition { get; set; } public Guid? PromotedMemoryItemId { get; set; } public Guid CreatedByPrincipalId { get; set; } public Guid? DecidedByPrincipalId { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } }
+public sealed class MemoryItemRecord { public Guid Id { get; set; } public Guid TenantId { get; set; } public Guid WorkspaceId { get; set; } public Guid? ProjectId { get; set; } public Guid? PrincipalId { get; set; } public Guid? AgentId { get; set; } public string Scope { get; set; } = "workspace"; public string Kind { get; set; } = "fact"; public string Status { get; set; } = "active"; public int CurrentVersion { get; set; } public Guid CurrentVersionId { get; set; } public string? Applicability { get; set; } public string? ExpiryCondition { get; set; } public string? RevocationReason { get; set; } public Guid CreatedByPrincipalId { get; set; } public DateTimeOffset CreatedAt { get; set; } public DateTimeOffset UpdatedAt { get; set; } public DateTimeOffset? RevokedAt { get; set; } public Guid? SupersededById { get; set; } }
 public sealed class MemoryVersionRecord { public Guid Id { get; set; } public Guid MemoryItemId { get; set; } public int Version { get; set; } public Guid? SourceCandidateId { get; set; } public string ContentReference { get; set; } = string.Empty; public string ContentHash { get; set; } = string.Empty; public long ContentLength { get; set; } public Guid CreatedByPrincipalId { get; set; } public DateTimeOffset CreatedAt { get; set; } }

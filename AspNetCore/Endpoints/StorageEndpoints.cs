@@ -22,23 +22,40 @@ public static class StorageEndpoints
             if (http.RequestServices.GetService<IStorageScopeRegistry>() is { } registry
                 && (!http.Request.Headers.ContainsKey(StorageScopeHttpExtensions.StorageHeader) || http.Request.Headers[StorageScopeHttpExtensions.StorageHeader] == "user"))
             {
-                var projects = new List<object>();
-                foreach (var scope in registry.List().Where(x => x.ScopeKind == "project"))
-                {
-                    try
+                // Each scope mounts independently (a few seconds for a first mount), so they are
+                // opened side by side; rows keep the registry's order and failures are projected
+                // afterwards, one at a time, because that touches the request context.
+                var scopes = registry.List().Where(x => x.ScopeKind == "project").ToArray();
+                var outcomes = new (List<object>? Rows, Exception? Error)[scopes.Length];
+                await Parallel.ForEachAsync(Enumerable.Range(0, scopes.Length),
+                    new ParallelOptions { MaxDegreeOfParallelism = StorageScopeRegistry.MountParallelism, CancellationToken = ct },
+                    async (index, token) =>
                     {
-                        await using var lease = await registry.AcquireAsync(scope.StorageId, ct).ConfigureAwait(false);
-                        var workspace = (registry as IWorkspaceRegistry)?.ReadWorkspace(scope.StorageId);
-                        projects.AddRange((await lease.Services.GetRequiredService<ProjectSessionStore>().ListProjectsAsync(selected, ct).ConfigureAwait(false)).Select(x => ToProject(x, scope.StorageId, workspace, scope)));
-                    }
-                    catch (Exception ex) when (!ct.IsCancellationRequested && StorageScopeRowError.CanRepresent(ex))
+                        var scope = scopes[index];
+                        try
+                        {
+                            await using var lease = await registry.AcquireAsync(scope.StorageId, token).ConfigureAwait(false);
+                            var workspace = (registry as IWorkspaceRegistry)?.ReadWorkspace(scope.StorageId);
+                            outcomes[index] = ((await lease.Services.GetRequiredService<ProjectSessionStore>().ListProjectsAsync(selected, token).ConfigureAwait(false))
+                                .Select(x => ToProject(x, scope.StorageId, workspace, scope)).ToList(), null);
+                        }
+                        catch (Exception ex) when (!token.IsCancellationRequested && StorageScopeRowError.CanRepresent(ex))
+                        {
+                            outcomes[index] = (null, ex);
+                        }
+                    }).ConfigureAwait(false);
+                var projects = new List<object>();
+                for (var index = 0; index < scopes.Length; index++)
+                {
+                    if (outcomes[index].Rows is { } rows) projects.AddRange(rows);
+                    else if (outcomes[index].Error is { } error)
                     {
                         // A scope that cannot mount is still listed: a workspace the person can see and act on
                         // beats one that silently disappears. The row carries the same classification contract as
                         // an error response, so the client can offer the same recovery actions here and in a toast.
-                        var failure = StorageScopeRowError.From(http, ex);
+                        var failure = StorageScopeRowError.From(http, error);
                         if (selected == TinadecCore.Memory.LifecycleStatuses.Active)
-                            projects.Add(UnavailableProject(scope, failure));
+                            projects.Add(UnavailableProject(scopes[index], failure));
                     }
                 }
                 return Results.Ok(projects);
@@ -116,16 +133,34 @@ public static class StorageEndpoints
                 return Results.BadRequest(new { code = "INVALID_LIFECYCLE_STATUS", message = "lifecycle_status must be active, archived, or trashed." });
             if (http.RequestServices.GetService<IStorageScopeRegistry>() is { } registry && !http.Request.Headers.ContainsKey(StorageScopeHttpExtensions.StorageHeader))
             {
+                var selectedProjectId = selected is null ? (Guid?)null : Guid.Parse(selected);
+                var scopes = registry.List().Where(x => selectedProjectId is null || x.ProjectId == selectedProjectId).ToArray();
+                var perScope = new List<object>[scopes.Length];
+                await Parallel.ForEachAsync(
+                    Enumerable.Range(0, scopes.Length),
+                    new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
+                    async (index, token) =>
+                    {
+                        var scope = scopes[index];
+                        try
+                        {
+                            await using var lease = await registry.AcquireAsync(scope.StorageId, token).ConfigureAwait(false);
+                            var records = await lease.Services.GetRequiredService<ProjectSessionStore>().ListSessionsAsync(selectedProjectId, status, token).ConfigureAwait(false);
+                            var defaults = await LoadSessionModeDefaultsAsync(records,
+                                lease.Services.GetRequiredService<IDbContextFactory<AgentConfigurationDbContext>>(),
+                                lease.Services.GetRequiredService<GlobalAgentConfiguration>(), token).ConfigureAwait(false);
+                            var list = new List<object>(records.Count);
+                            foreach (var record in records) list.Add(ToSessionEnriched(record, scope.StorageId, defaults));
+                            perScope[index] = list;
+                        }
+                        catch (Exception ex) when (selectedProjectId is null && scope.ScopeKind != "user" && !token.IsCancellationRequested && StorageScopeRowError.CanRepresent(ex))
+                        {
+                            // Keep aggregate session roster responsive when a non-user project scope is temporarily locked or unavailable.
+                        }
+                    }).ConfigureAwait(false);
                 var aggregate = new List<object>();
-                foreach (var scope in registry.List().Where(x => selected is null || x.ProjectId == Guid.Parse(selected)))
-                {
-                    await using var lease = await registry.AcquireAsync(scope.StorageId, ct).ConfigureAwait(false);
-                    var records = await lease.Services.GetRequiredService<ProjectSessionStore>().ListSessionsAsync(selected is null ? null : Guid.Parse(selected), status, ct).ConfigureAwait(false);
-                    var defaults = await LoadSessionModeDefaultsAsync(records,
-                        lease.Services.GetRequiredService<IDbContextFactory<AgentConfigurationDbContext>>(),
-                        lease.Services.GetRequiredService<GlobalAgentConfiguration>(), ct).ConfigureAwait(false);
-                    foreach (var record in records) aggregate.Add(ToSessionEnriched(record, scope.StorageId, defaults));
-                }
+                foreach (var list in perScope)
+                    if (list is not null) aggregate.AddRange(list);
                 return Results.Ok(aggregate);
             }
             var sessions = await store.ListSessionsAsync(selected is null ? null : Guid.Parse(selected), status, ct).ConfigureAwait(false);
@@ -195,7 +230,8 @@ public static class StorageEndpoints
                     modelOverride = new SessionModelOverride(requestedOverride.ProviderInstanceId, requestedOverride.Model);
                 }
                 var session = await store.CreateSessionAsync(projectId, request.Title, modeVersionId.Value, modelOverride, conversationNodeKey, conversationTemplateSlug, ct,
-                    viewMode: request.ViewMode ?? "flat", permissionMode: request.PermissionMode, spaceOptions: spaceOptions).ConfigureAwait(false);
+                    viewMode: request.ViewMode ?? "flat", permissionMode: request.PermissionMode, spaceOptions: spaceOptions,
+                    origin: request.Origin, boardTaskId: request.BoardTaskId).ConfigureAwait(false);
                 return Results.Created($"/api/v1/sessions/{session.Id}", await ToSessionEnrichedAsync(session, cfgFactory, globalConfig, ct).ConfigureAwait(false));
             }
             catch (KeyNotFoundException) { return Results.NotFound(new { code = "PROJECT_NOT_FOUND" }); }
@@ -240,10 +276,14 @@ public static class StorageEndpoints
                 var modelOverride = request.MeetingModelOverride is null
                     ? null
                     : new SessionModelOverride(request.MeetingModelOverride.ProviderInstanceId, request.MeetingModelOverride.Model);
+                var modeSwitched = requestedMode.HasValue && requestedMode.Value != session.ModeVersionId;
+                var clearSpaceOptions = (request.HasExplicitSpaceOptions && spaceOptions is null)
+                    || (modeSwitched && !request.HasExplicitSpaceOptions);
                 session = await store.UpdateSessionModeAsync(id, requestedMode, modelOverride, ct,
                     permissionMode: request.PermissionMode, spaceOptions: spaceOptions,
                     clearMeetingModelOverride: request.ClearMeetingModelOverride, title: request.Title,
-                    expectedSettingsRevision: request.ExpectedSettingsRevision).ConfigureAwait(false);
+                    expectedSettingsRevision: request.ExpectedSettingsRevision,
+                    clearSpaceOptions: clearSpaceOptions).ConfigureAwait(false);
                 if (session is null) return Results.NotFound(new { code = "SESSION_NOT_FOUND" });
                 return Results.Ok(await ToSessionEnrichedAsync(session, cfgFactory, globalConfig, ct).ConfigureAwait(false));
             }
@@ -360,26 +400,40 @@ public static class StorageEndpoints
             return Results.Ok((await lifecycle.ListRunsAsync(id, ct).ConfigureAwait(false)).Select(ToRun));
         });
 
-        app.MapGet("/api/v1/events", async (HttpContext context, string? sessionId, string? session_id, long? afterSeq, long? after_seq, StorageLifecycleService lifecycle, CancellationToken ct) =>
+        app.MapGet("/api/v1/events", async (HttpContext context, string? sessionId, string? session_id, string? cursor, StorageLifecycleService lifecycle, CancellationToken ct) =>
         {
             var selected = sessionId ?? session_id;
+            // The feed is a session's live view. An unfiltered subscription has no consumer: every
+            // renderer subscriber scopes to a session, and the desktop no longer opens one this way.
+            // It used to replay the whole scope's journal (and, before that, re-read every index row
+            // on each 200 ms tick) for nobody.
+            if (selected is null)
+            {
+                context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                await context.Response.WriteAsJsonAsync(new { code = "SESSION_REQUIRED", message = "Live events are read for one session: pass session_id." }, ct).ConfigureAwait(false);
+                return;
+            }
             Guid? selectedSessionId = null;
-            if (selected is not null)
             {
                 if (!Guid.TryParse(selected, out var parsed)) { context.Response.StatusCode = StatusCodes.Status400BadRequest; return; }
                 selectedSessionId = parsed;
             }
-            var cursor = afterSeq ?? after_seq ?? 0;
-            if (context.Request.Headers.TryGetValue("Last-Event-ID", out var lastEventId)
-                && long.TryParse(lastEventId.ToString(), out var headerCursor))
+            var resumeText = cursor;
+            if (string.IsNullOrWhiteSpace(resumeText) && context.Request.Headers.TryGetValue("Last-Event-ID", out var lastEventId))
+                resumeText = lastEventId.ToString();
+            var followWatermarks = new Dictionary<Guid, long>();
+            if (!string.IsNullOrWhiteSpace(resumeText))
             {
-                cursor = Math.Max(cursor, headerCursor);
-            }
-            if (cursor < 0)
-            {
-                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                await context.Response.WriteAsJsonAsync(new { code = "INVALID_EVENT_CURSOR" }, ct).ConfigureAwait(false);
-                return;
+                // A cursor that cannot be parsed is rejected rather than ignored: silently
+                // dropping it would replay the whole session on every reconnect and look like
+                // a working stream while duplicating every event the client already has.
+                if (!EventCursor.TryParse(resumeText, out var resumed))
+                {
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    await context.Response.WriteAsJsonAsync(new { code = "INVALID_EVENT_CURSOR", message = "cursor must be run:sequence pairs, comma separated." }, ct).ConfigureAwait(false);
+                    return;
+                }
+                followWatermarks = resumed;
             }
             context.Response.StatusCode = StatusCodes.Status200OK;
             context.Response.ContentType = "text/event-stream";
@@ -387,35 +441,28 @@ public static class StorageEndpoints
             context.Response.Headers["X-Accel-Buffering"] = "no";
             try
             {
-                // Event sequences are allocated per run, so the client-facing
-                // Last-Event-ID cursor cannot be used as a database key once a
-                // new run restarts at sequence one. The initial replay honors
-                // the cursor; follow cycles poll a timestamp watermark and
-                // de-duplicate by per-run sequence instead of rescanning the
-                // whole journal on every tick.
+                // One watermark-driven read serves both the initial replay and the follow
+                // cycles: with an empty vector it reads the session from the start, and with a
+                // resumed vector it reads only what the subscriber has not consumed. Sequences
+                // are per run, so a scalar cursor cannot express that once a second run exists.
                 var lastSequenceByRun = new Dictionary<string, long>(StringComparer.Ordinal);
                 var unsequencedSeenIds = new HashSet<string>(StringComparer.Ordinal);
                 var lastHeartbeat = DateTimeOffset.UtcNow;
                 var initialReplay = true;
-                var followSince = DateTimeOffset.MinValue;
 
                 while (!ct.IsCancellationRequested)
                 {
-                    var events = initialReplay
-                        ? await lifecycle.ReplayEventsAsync(selectedSessionId, 0, ct).ConfigureAwait(false)
-                        : await lifecycle.FollowEventsAsync(selectedSessionId, followSince, ct).ConfigureAwait(false);
+                    var signalTask = lifecycle.GetEventSignalTask();
+                    var events = await lifecycle.FollowEventsAsync(selectedSessionId, followWatermarks, ct).ConfigureAwait(false);
                     var wrote = false;
                     foreach (var item in events)
                     {
-                        if (item.Timestamp > followSince) followSince = item.Timestamp - EventFollowOverlap;
                         var sequence = GetEventSequence(item);
                         var runKey = item.RunId ?? string.Empty;
                         if (sequence is not null)
                         {
                             if (lastSequenceByRun.TryGetValue(runKey, out var seen) && sequence.Value <= seen) continue;
                             lastSequenceByRun[runKey] = sequence.Value;
-                            if (initialReplay && sequence.Value <= cursor) continue;
-                            if (sequence.Value > cursor) cursor = sequence.Value;
                         }
                         else if (!unsequencedSeenIds.Add(item.EventId)) continue;
                         await WriteEventAsync(context, item, sequence, ct).ConfigureAwait(false);
@@ -425,13 +472,22 @@ public static class StorageEndpoints
                     var now = DateTimeOffset.UtcNow;
                     if (initialReplay || now - lastHeartbeat >= EventHeartbeatInterval)
                     {
-                        await WriteHeartbeatAsync(context, cursor, ct).ConfigureAwait(false);
+                        await WriteHeartbeatAsync(context, followWatermarks, ct).ConfigureAwait(false);
                         lastHeartbeat = now;
                         wrote = true;
                     }
                     initialReplay = false;
                     if (wrote) await context.Response.Body.FlushAsync(ct).ConfigureAwait(false);
-                    await Task.Delay(EventFollowPollInterval, ct).ConfigureAwait(false);
+                    if (events.Count == 0)
+                    {
+                        try
+                        {
+                            await signalTask.WaitAsync(EventFollowPollInterval, ct).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -511,6 +567,7 @@ public static class StorageEndpoints
         id = session.Id, project_id = session.ProjectId, title = session.Title, status = session.Status,
         mode_version_id = session.ModeVersionId,
         view_mode = session.ViewMode ?? "flat",
+        origin = session.Origin, board_task_id = session.BoardTaskId,
         permission_mode = session.PermissionMode ?? "default", space_options = ToSpaceOptionsDto(ProjectSessionStore.ReadSpaceOptions(session)), settings_revision = session.SettingsRevision,
         meeting_model_override = ToMeetingModelOverride(session), summary = session.Summary,
         history_revision = session.HistoryRevision, created_at = session.CreatedAt, updated_at = session.UpdatedAt,
@@ -580,14 +637,46 @@ public static class StorageEndpoints
             latestModeVersionId = resolvedDefault;
             hasUpdate = session.ModeVersionId != resolvedDefault;
         }
-        return new { id = session.Id, storage_id = storageId, project_id = session.ProjectId, title = session.Title, status = session.Status, view_mode = session.ViewMode ?? "flat", mode_version_id = session.ModeVersionId, conversation_node_key = session.ConversationNodeKey, conversation_template_slug = session.ConversationTemplateSlug, meeting_model_override = ToMeetingModelOverride(session), permission_mode = session.PermissionMode ?? "default", space_options = ToSpaceOptionsDto(ProjectSessionStore.ReadSpaceOptions(session)), settings_revision = session.SettingsRevision, has_update = hasUpdate, latest_mode_version_id = latestModeVersionId, summary = session.Summary, history_revision = session.HistoryRevision, created_at = session.CreatedAt, updated_at = session.UpdatedAt, lifecycle_status = session.LifecycleStatus, trashed_at = session.TrashedAt };
+        return new { id = session.Id, storage_id = storageId, project_id = session.ProjectId, title = session.Title, status = session.Status, view_mode = session.ViewMode ?? "flat", origin = session.Origin, board_task_id = session.BoardTaskId, mode_version_id = session.ModeVersionId, conversation_node_key = session.ConversationNodeKey, conversation_template_slug = session.ConversationTemplateSlug, meeting_model_override = ToMeetingModelOverride(session), permission_mode = session.PermissionMode ?? "default", space_options = ToSpaceOptionsDto(ProjectSessionStore.ReadSpaceOptions(session)), settings_revision = session.SettingsRevision, has_update = hasUpdate, latest_mode_version_id = latestModeVersionId, summary = session.Summary, history_revision = session.HistoryRevision, created_at = session.CreatedAt, updated_at = session.UpdatedAt, lifecycle_status = session.LifecycleStatus, trashed_at = session.TrashedAt };
     }
 
     internal static SpaceRunOptions? ToSpaceOptions(SpaceRunOptionsDto? options) => options is null ? null
-        : new(options.PlanFirst, options.SpecEnabled, options.MultiAgent, options.WorkflowModeVersionId, options.BulletinBoard, options.Worktree);
+        : SpaceRunOptions.Normalize(new SpaceRunOptions(
+            options.PlanFirst,
+            options.SpecEnabled,
+            options.MultiAgent,
+            options.WorkflowModeVersionId,
+            options.BulletinBoard,
+            options.Worktree,
+            options.ContextStrategy,
+            options.ContextAdvanced is { } adv
+                ? new ContextPolicyParamsOverride(
+                    adv.RecallFidelity,
+                    adv.CompactionTriggerRatio,
+                    adv.RecentMessageLimit,
+                    adv.AllowCrossSessionRecall,
+                    adv.EvolutionMode,
+                    adv.CoreMarkdownMaxTokens)
+                : null));
 
     internal static SpaceRunOptionsDto? ToSpaceOptionsDto(SpaceRunOptions? options) => options is null ? null
-        : new(options.PlanFirst, options.SpecEnabled, options.MultiAgent, options.WorkflowModeVersionId, options.BulletinBoard, options.Worktree);
+        : new(
+            options.PlanFirst,
+            options.SpecEnabled,
+            options.MultiAgent,
+            options.WorkflowModeVersionId,
+            options.BulletinBoard,
+            options.Worktree,
+            options.ContextStrategy,
+            ContextPolicyParamsOverride.Normalize(options.ContextAdvanced) is { } adv
+                ? new ContextPolicyParamsOverrideDto(
+                    adv.RecallFidelity,
+                    adv.CompactionTriggerRatio,
+                    adv.RecentMessageLimit,
+                    adv.AllowCrossSessionRecall,
+                    adv.EvolutionMode,
+                    adv.CoreMarkdownMaxTokens)
+                : null);
 
     internal static Task ValidateWorkflowAsync(SpaceRunOptions? options, Guid tenantId, Guid workspaceId,
         IDbContextFactory<AgentConfigurationDbContext> cfgFactory, CancellationToken ct) =>
@@ -642,25 +731,41 @@ public static class StorageEndpoints
             media_type = attachment.MediaType,
             content_length = attachment.ContentLength,
             content_hash = attachment.ContentHash,
+            origin = attachment.Origin,
+            project_id = attachment.ProjectId,
+            source_path = attachment.SourcePath,
+            delivered_to_model = attachment.DeliveredToModel,
+            delivered_run_id = attachment.DeliveredRunId,
+            delivered_at = attachment.DeliveredAt,
             created_at = attachment.CreatedAt,
             bound_at = attachment.BoundAt
         }).ToArray()
     };
     private static object ToRun(RunRecord run) => new { id = run.Id, session_id = run.SessionId, trigger_message_id = run.TriggerMessageId, status = run.Status, summary = run.Summary, task_revision = run.TaskRevision, latest_event_sequence = run.LastEventSequence, latest_event_at = run.LastEventAt, created_at = run.CreatedAt, updated_at = run.UpdatedAt, completed_at = run.CompletedAt };
 
-    private static readonly TimeSpan EventFollowPollInterval = TimeSpan.FromMilliseconds(200);
-    private static readonly TimeSpan EventFollowOverlap = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan EventFollowPollInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan EventHeartbeatInterval = TimeSpan.FromSeconds(15);
     private static readonly JsonSerializerOptions SseJsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
     private static async Task WriteEventAsync(HttpContext context, EventEnvelope item, long? sequence, CancellationToken cancellationToken)
     {
-        if (sequence is not null) await context.Response.WriteAsync($"id: {sequence.Value}\n", cancellationToken).ConfigureAwait(false);
+        if (sequence is not null && Guid.TryParse(item.RunId, out var runId))
+            await context.Response.WriteAsync($"id: {EventCursor.EncodeEvent(runId, sequence.Value)}\n", cancellationToken).ConfigureAwait(false);
         await context.Response.WriteAsync($"event: {item.EventType}\ndata: {JsonSerializer.Serialize(item, SseJsonOptions)}\n\n", cancellationToken).ConfigureAwait(false);
     }
 
-    private static Task WriteHeartbeatAsync(HttpContext context, long cursor, CancellationToken cancellationToken) =>
-        context.Response.WriteAsync($"event: heartbeat\ndata: {{\"after_seq\":{cursor}}}\n\n", cancellationToken);
+    /// <summary>
+    /// The heartbeat carries the whole watermark vector, not just the run that last spoke: a
+    /// subscriber that only kept the last scalar id would lose every other run's position and
+    /// replay those runs from zero on reconnect.
+    /// </summary>
+    private static Task WriteHeartbeatAsync(HttpContext context, IReadOnlyDictionary<Guid, long> watermarks, CancellationToken cancellationToken)
+    {
+        var vector = EventCursor.EncodeVector(watermarks);
+        var afterSeq = watermarks.Count == 0 ? 0 : watermarks.Values.Max();
+        var id = vector.Length == 0 ? string.Empty : $"id: {vector}\n";
+        return context.Response.WriteAsync($"{id}event: heartbeat\ndata: {{\"after_seq\":{afterSeq},\"cursor\":\"{vector}\"}}\n\n", cancellationToken);
+    }
 
     private static long? GetEventSequence(EventEnvelope item)
     {

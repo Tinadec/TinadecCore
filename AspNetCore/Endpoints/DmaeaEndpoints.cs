@@ -2,8 +2,10 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using TinadecCore.Abstractions.Ports;
 using TinadecCore.AgentConfiguration;
+using TinadecCore.Contracts.Dtos;
 using TinadecCore.DmaEA;
 using TinadecCore.Lifecycle;
 using TinadecCore.Memory;
@@ -52,7 +54,7 @@ public static class DmaeaEndpoints
             context.Response.Headers.CacheControl = "no-cache";
             try
             {
-                await foreach (var chunk in coordinator.FollowAsync(runGuid, turn_id, cursor, CancellationToken.None))
+                await foreach (var chunk in coordinator.FollowAsync(runGuid, turn_id, cursor, context.RequestAborted))
                 {
                     if (chunk.Kind is "heartbeat")
                     {
@@ -119,8 +121,12 @@ public static class DmaeaEndpoints
                 declaredGraph = run is null ? OrchestrationGraphProjection.FromSnapshot(snapshotJson)
                     : ProjectFrozenGraph(frozenRun, snapshotJson);
             }
-            if (run is null) return Results.Json(new { run = (object?)null, graph = declaredGraph, nodes = Array.Empty<object>(), lanes = Array.Empty<object>(), flows = Array.Empty<object>(), assignments = Array.Empty<object>(), step_results = Array.Empty<object>(), context_packs = Array.Empty<object>(), supervision_findings = Array.Empty<object>() }, options: new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower });
-            var events = await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
+            if (run is null) return Results.Json(new { run = (object?)null, graph = declaredGraph, nodes = Array.Empty<object>(), lanes = Array.Empty<object>(), flows = Array.Empty<object>(), teammates = Array.Empty<object>(), assignments = Array.Empty<object>(), step_results = Array.Empty<object>(), context_packs = Array.Empty<object>(), supervision_findings = Array.Empty<object>() }, options: Options);
+            // The snapshot describes one run, so it reads that run's events only, and only the
+            // kinds it projects: the desktop refreshes this view after every live event batch,
+            // and most of a session's rows are model output deltas it never looks at. Reading the
+            // whole session also labelled other runs' step results with this run's id.
+            var events = await lifecycle.ReplayRunEventsAsync(sessionGuid, run.Id, ct, SessionOrchestrationEventTypes);
             var checkpointRow = await lifecycle.GetCurrentRunCheckpointAsync(run.Id, ct);
             FullDuplexCheckpointV1? checkpoint = null;
             if (checkpointRow is not null)
@@ -227,14 +233,12 @@ public static class DmaeaEndpoints
                 nodes,
                 lanes,
                 flows = OrchestrationGraphProjection.FlowsFromCheckpoint(checkpoint, frozenRun?.Graph?.ConversationTemplateSlug),
+                teammates = FullDuplexRunEngine.ProjectTeammateSnapshots(checkpoint),
                 assignments = Array.Empty<object>(),
                 step_results = stepResults,
                 context_packs = Array.Empty<object>(),
                 supervision_findings = Array.Empty<object>()
-            }, options: new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
-            {
-                PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.SnakeCaseLower
-            });
+            }, options: Options);
         });
 
         // run_id narrows the replay to one run in the index query; limit keeps the most recent
@@ -258,8 +262,8 @@ public static class DmaeaEndpoints
             }
             if (await sessions.FindAsync(sessionGuid, ct) is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Session was not found." });
             var events = runGuid is { } run
-                ? await lifecycle.ReplayRunEventsAsync(sessionGuid, run, ct)
-                : await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
+                ? await lifecycle.ReplayRunEventsAsync(sessionGuid, run, ct, ToolTimelineEventTypes)
+                : await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct, ToolTimelineEventTypes);
             var items = BuildToolExecutionTimeline(events, sessionId);
             IReadOnlyList<object> page = limit is { } take && items.Count > take ? items.Skip(items.Count - take).ToList() : items;
             return Results.Ok(page);
@@ -269,7 +273,7 @@ public static class DmaeaEndpoints
         {
             if (!Guid.TryParse(sessionId, out var sessionGuid)) return Results.BadRequest(new { code = "INVALID_SESSION_ID" });
             if (await sessions.FindAsync(sessionGuid, ct) is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Session was not found." });
-            var events = await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct);
+            var events = await lifecycle.ReplayEventsAsync(sessionGuid, 0, ct, TaskNodeEventTypes);
             var nodes = events.Where(e => e.EventType is "task.assigned" or "step.result.created" or "worker.completed" or "worker.blocked" or "worker.failed").Select(e => new
             {
                 id = PayloadString(e.Payload, "task_id") ?? PayloadString(e.Payload, "task_node_id"),
@@ -325,6 +329,134 @@ public static class DmaeaEndpoints
             }
         });
 
+        app.MapGet("/api/v1/runs/{runId}/teammates", async (string runId, IServiceProvider services, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(runId, out var runGuid))
+                return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
+
+            var control = services.GetService<ITeammateControlPort>()
+                ?? services.GetService<IFullDuplexRunEngine>() as ITeammateControlPort;
+            if (control is null)
+                return Results.Json(new { code = "SERVICE_UNAVAILABLE", message = "Teammate control port is unavailable." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            try
+            {
+                var result = await control.ListTeammatesAsync(runGuid, ct).ConfigureAwait(false);
+                return Results.Json(result, Options);
+            }
+            catch (TeammateControlException ex)
+            {
+                return Results.Json(new { code = ex.Code, message = ex.Message }, statusCode: ex.StatusCode);
+            }
+        })
+        .Produces<TeammateListResponseDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status404NotFound);
+
+        app.MapPost("/api/v1/runs/{runId}/teammates/{handle}/steer", async (string runId, string handle, HttpRequest httpRequest, IServiceProvider services, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(runId, out var runGuid))
+                return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
+
+            TeammateSteerRequestDto? body = null;
+            try
+            {
+                if (httpRequest.ContentLength is null or > 0)
+                {
+                    body = await JsonSerializer.DeserializeAsync<TeammateSteerRequestDto>(httpRequest.Body, Options, ct).ConfigureAwait(false);
+                }
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { code = "INVALID_PAYLOAD", message = "Request body must be valid JSON." });
+            }
+
+            if (body is null || string.IsNullOrWhiteSpace(body.Message))
+                return Results.BadRequest(new { code = "INVALID_STEER_MESSAGE", message = "Steer message is required." });
+
+            var control = services.GetService<ITeammateControlPort>()
+                ?? services.GetService<IFullDuplexRunEngine>() as ITeammateControlPort;
+            if (control is null)
+                return Results.Json(new { code = "SERVICE_UNAVAILABLE", message = "Teammate control port is unavailable." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            try
+            {
+                var receipt = await control.SteerTeammateAsync(runGuid, handle, body, ct).ConfigureAwait(false);
+                return Results.Json(receipt, Options);
+            }
+            catch (TeammateControlException ex)
+            {
+                return Results.Json(new { code = ex.Code, message = ex.Message }, statusCode: ex.StatusCode);
+            }
+        })
+        .Produces<TeammateSteerReceiptDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict);
+
+        app.MapPost("/api/v1/runs/{runId}/teammates/{handle}/pause", async (string runId, string handle, HttpRequest httpRequest, IServiceProvider services, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(runId, out var runGuid))
+                return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
+
+            TeammatePauseRequestDto? body = null;
+            if (httpRequest.ContentLength is > 0)
+            {
+                try
+                {
+                    body = await JsonSerializer.DeserializeAsync<TeammatePauseRequestDto>(httpRequest.Body, Options, ct).ConfigureAwait(false);
+                }
+                catch (JsonException)
+                {
+                    return Results.BadRequest(new { code = "INVALID_PAYLOAD", message = "Request body must be valid JSON." });
+                }
+            }
+
+            var control = services.GetService<ITeammateControlPort>()
+                ?? services.GetService<IFullDuplexRunEngine>() as ITeammateControlPort;
+            if (control is null)
+                return Results.Json(new { code = "SERVICE_UNAVAILABLE", message = "Teammate control port is unavailable." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            try
+            {
+                var receipt = await control.PauseTeammateAsync(runGuid, handle, body?.Reason, ct).ConfigureAwait(false);
+                return Results.Json(receipt, Options);
+            }
+            catch (TeammateControlException ex)
+            {
+                return Results.Json(new { code = ex.Code, message = ex.Message }, statusCode: ex.StatusCode);
+            }
+        })
+        .Produces<TeammateControlReceiptDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict);
+
+        app.MapPost("/api/v1/runs/{runId}/teammates/{handle}/resume", async (string runId, string handle, IServiceProvider services, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(runId, out var runGuid))
+                return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
+
+            var control = services.GetService<ITeammateControlPort>()
+                ?? services.GetService<IFullDuplexRunEngine>() as ITeammateControlPort;
+            if (control is null)
+                return Results.Json(new { code = "SERVICE_UNAVAILABLE", message = "Teammate control port is unavailable." }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
+            try
+            {
+                var receipt = await control.ResumeTeammateAsync(runGuid, handle, ct).ConfigureAwait(false);
+                return Results.Json(receipt, Options);
+            }
+            catch (TeammateControlException ex)
+            {
+                return Results.Json(new { code = ex.Code, message = ex.Message }, statusCode: ex.StatusCode);
+            }
+        })
+        .Produces<TeammateControlReceiptDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status404NotFound)
+        .ProducesProblem(StatusCodes.Status409Conflict);
+
         app.MapGet("/api/v1/runs/{runId}/orchestration", async (string runId, StorageLifecycleService lifecycle, IAgentInstanceService instances, ILifecycleManager manager, IDbContextFactory<AgentConfigurationDbContext> agentConfigFactory, CancellationToken ct) =>
         {
             if (!Guid.TryParse(runId, out var runGuid)) return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
@@ -368,7 +500,7 @@ public static class DmaeaEndpoints
                     taskLaneById.TryAdd(task.TaskId.ToString(), LaneOfTask(task));
                 }
             }
-            var events = (await lifecycle.ReplayEventsAsync(run.SessionId, 0, ct)).Where(e => e.RunId == runGuid.ToString()).ToList();
+            var events = await lifecycle.ReplayRunEventsAsync(run.SessionId, runGuid, ct, RunOrchestrationEventTypes);
             // Agent display names for the run's instances (plan 配置体验改造 B)：
             // 前端不再显示 role/slug/GUID 兜底。
             var agentInstanceRows = await instances.ListByRunAsync(runGuid, ct);
@@ -533,6 +665,7 @@ public static class DmaeaEndpoints
                 nodes,
                 lanes,
                 flows = OrchestrationGraphProjection.FlowsFromCheckpoint(checkpoint, conversationTemplateSlug),
+                teammates = FullDuplexRunEngine.ProjectTeammateSnapshots(checkpoint),
                 assignments,
                 step_results = stepResults,
                 agent_instances = agentInstancesProjection,
@@ -551,7 +684,10 @@ public static class DmaeaEndpoints
                     created_at = e.Timestamp
                 }).ToList()
             }, Options);
-        });
+        })
+        .Produces<RunOrchestrationResponseDto>(StatusCodes.Status200OK)
+        .ProducesProblem(StatusCodes.Status400BadRequest)
+        .ProducesProblem(StatusCodes.Status404NotFound);
 
         app.MapGet("/api/v1/runs/{runId}/agent-lineage", async (string runId, IAgentInstanceService instances, CancellationToken ct) =>
         {
@@ -578,6 +714,20 @@ public static class DmaeaEndpoints
                 created_at = a.CreatedAt,
                 updated_at = a.UpdatedAt
             }));
+        });
+
+        app.MapGet("/api/v1/runs/{runId}/dossier", async (string runId, int? limit, StorageLifecycleService lifecycle, IRunDossier dossier, CancellationToken ct) =>
+        {
+            if (!Guid.TryParse(runId, out var runGuid)) return Results.BadRequest(new { code = "INVALID_RUN_ID", message = "Run id must be a valid Guid." });
+            var run = await lifecycle.FindRunAsync(runGuid, ct);
+            if (run is null) return Results.NotFound(new { code = "NOT_FOUND", message = "Run was not found." });
+
+            var sectionLimit = Math.Clamp(limit ?? 20, 1, CoreVirtualToolPolicy.RunDossierSectionLimit);
+            var result = await dossier.BuildAsync(
+                new RunDossierQuery(run.TenantId, run.WorkspaceId, run.SessionId, runGuid, sectionLimit), ct);
+            return result is null
+                ? Results.NotFound(new { code = "NOT_FOUND", message = "Run was not found." })
+                : Results.Ok(result);
         });
 
         app.MapGet("/api/v1/sessions/{sessionId}/context-versions", async (string sessionId, string? run_id, string? runId, int? limit, IConversationStore conversations, ProjectSessionStore sessions, CancellationToken ct) =>
@@ -718,6 +868,9 @@ public static class DmaeaEndpoints
                 {
                     node_key = node.NodeKey,
                     label = authored.ValueKind == JsonValueKind.Object && authored.TryGetProperty("label", out var label) ? label.GetString() : node.AgentSlug,
+                    i18n = authored.ValueKind == JsonValueKind.Object && authored.TryGetProperty("i18n", out var i18n) && i18n.ValueKind == JsonValueKind.Object
+                        ? i18n
+                        : (JsonElement?)null,
                     layer = node.Layer,
                     agent_definition_id = definitions.FirstOrDefault(agent => agent.Id == node.AgentSlug)?.AgentDefinitionId,
                     is_conversation = node.IsConversation,
@@ -853,15 +1006,26 @@ public static class DmaeaEndpoints
         return null;
     }
 
+    // Event kinds each projection reads, passed to the replay so the index query filters them
+    // instead of every row costing a journal read. Keep each list equal to what its projection
+    // matches on: a kind missing here silently disappears from the view.
+    private static readonly string[] ToolTimelineEventTypes =
+    [
+        "step.result.created", "task.assigned",
+        "tool.execution.requested", "tool.execution.completed", "tool.execution.failed", "tool.execution.outcome_unknown",
+        "approval.requested", "approval.decided", "governance.permission_decided"
+    ];
+    private static readonly string[] TaskNodeEventTypes =
+        ["task.assigned", "step.result.created", "worker.completed", "worker.blocked", "worker.failed"];
+    private static readonly string[] SessionOrchestrationEventTypes = TaskNodeEventTypes;
+    private static readonly string[] RunOrchestrationEventTypes =
+        ["task.dispatched", .. TaskNodeEventTypes, "supervision.requested", "supervision.completed", "context.packed"];
+
     private static IReadOnlyList<object> BuildToolExecutionTimeline(
         IReadOnlyList<TinadecCore.Contracts.Events.EventEnvelope> events,
         string sessionId)
     {
-        var relevant = events.Where(e => e.EventType is "step.result.created" or "task.assigned"
-                or "tool.execution.requested" or "tool.execution.completed"
-                or "tool.execution.failed" or "tool.execution.outcome_unknown"
-                or "approval.requested" or "approval.decided" or "governance.permission_decided")
-            .ToList();
+        var relevant = events.Where(e => ToolTimelineEventTypes.Contains(e.EventType)).ToList();
 
         // A policy-level permission decision may only carry permission_request_id.
         // approval.requested is the durable bridge from that request to the concrete

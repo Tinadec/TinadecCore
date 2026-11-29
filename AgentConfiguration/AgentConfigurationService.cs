@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using TinadecCore.Abstractions;
 using TinadecCore.Abstractions.Ports;
 using TinadecCore.Persistence;
 
@@ -18,12 +19,18 @@ public sealed class AgentConfigurationService : IAgentConfigurationService
 {
     private readonly IDbContextFactory<AgentConfigurationDbContext> _dbFactory;
     private readonly ITenantContextAccessor _tenant;
+    private readonly IAgentTopologyService _topology;
 
-    public AgentConfigurationService(IDbContextFactory<AgentConfigurationDbContext> dbFactory, ITenantContextAccessor tenant, IContentStore content)
+    public AgentConfigurationService(
+        IDbContextFactory<AgentConfigurationDbContext> dbFactory,
+        ITenantContextAccessor tenant,
+        IContentStore content,
+        IAgentTopologyService topology)
     {
         _dbFactory = dbFactory;
         _tenant = tenant;
         _ = content;
+        _topology = topology;
     }
 
     public async Task<object> CreateDraftAsync(string kind, object payload, CancellationToken cancellationToken = default)
@@ -48,73 +55,93 @@ public sealed class AgentConfigurationService : IAgentConfigurationService
         if (entityId == Guid.Empty) throw new ArgumentException("Entity id is required.", nameof(entityId));
         var scope = _tenant.Current;
         var now = DateTimeOffset.UtcNow;
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-
-        var agent = await db.AgentDefinitions.SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
-        if (agent is not null)
+        // The three branches return different anonymous shapes, so the type argument is explicit:
+        // without it inference fails and the void overload is selected instead.
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync<object>(async ct =>
         {
-            CheckDraft(agent.Status, agent.Revision, ifMatchRevision);
-            ValidateLayer(agent.Layer);
-            if (string.IsNullOrWhiteSpace(agent.DisplayName)) throw new InvalidDataException("Agent display name is required.");
-            var version = (await db.AgentVersions.Where(x => x.AgentDefinitionId == agent.Id).MaxAsync(x => (int?)x.Version, cancellationToken).ConfigureAwait(false) ?? 0) + 1;
-            var snapshot = JsonSerializer.Serialize(new { id = agent.Id, slug = agent.Slug, display_name = agent.DisplayName, layer = agent.Layer, role = agent.Role, capabilities = ParseJson(agent.CapabilitiesJson), model_strategy = ParseJson(agent.ModelStrategyJson), tool_scope = ParseJson(agent.ToolScopeJson), system_prompt = agent.SystemPrompt, description = agent.Description, enabled = agent.Enabled });
-            var hash = Hash(snapshot);
-            db.AgentVersions.Add(new AgentVersionRecord { Id = Guid.NewGuid(), TenantId = agent.TenantId, WorkspaceId = agent.WorkspaceId, AgentDefinitionId = agent.Id, Version = version, Layer = agent.Layer, Role = agent.Role, SnapshotJson = snapshot, ContentHash = hash, ContentLength = Encoding.UTF8.GetByteCount(snapshot), Status = "published", Revision = 1, CreatedAt = now, CreatedByPrincipalId = scope.PrincipalId });
-            agent.Version = version; agent.Status = "published"; agent.Revision++; agent.UpdatedAt = now; agent.UpdatedByPrincipalId = scope.PrincipalId;
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false); await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new { id = agent.Id, kind = "agent", version, revision = agent.Revision, content_hash = hash };
-        }
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
 
-        var mode = await db.AgentModes.SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
-        if (mode is not null)
-        {
-            CheckDraft(mode.Status, mode.Revision, ifMatchRevision);
-            var nodes = await db.ModeNodes.AsNoTracking().Where(x => x.ModeId == mode.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "draft").ToListAsync(cancellationToken).ConfigureAwait(false);
-            if (!nodes.Any(x => x.Layer == "execution")) throw new InvalidDataException("Mode must contain at least one execution-layer node.");
-            var edges = await db.ModeEdges.AsNoTracking().Where(x => x.ModeId == mode.Id && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.Status == "draft").ToListAsync(cancellationToken).ConfigureAwait(false);
-            // Graph semantics shared with pack admission (GraphValidation): replaces
-            // the legacy hardcoded operation-layer-meeting check. The conversation
-            // node is resolved by marker → capability → legacy meeting tiers.
-            var agentIds = nodes.Select(x => x.AgentDefinitionId).Distinct().ToArray();
-            var agentDefs = await db.AgentDefinitions.AsNoTracking()
-                .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && agentIds.Contains(x.Id))
-                .ToListAsync(cancellationToken).ConfigureAwait(false);
-            var agentRefs = agentDefs.Select(x => new GraphValidation.AgentRef(x.Id.ToString(), x.Slug, x.Layer, ParseCapabilities(x.CapabilitiesJson))).ToArray();
-            var nodeRefs = nodes.Select(x => new GraphValidation.NodeRef(x.NodeKey, x.AgentDefinitionId.ToString(), x.Layer, x.Label, ParseConfig(x.ConfigJson), default)).ToArray();
-            var edgeRefs = edges.Select(x => new GraphValidation.EdgeRef(x.EdgeKey, x.SourceNodeKey, x.TargetNodeKey)).ToArray();
-            GraphValidation.ValidateModeGraph(mode.Slug, nodeRefs, edgeRefs, agentRefs);
-            var snapshot = JsonSerializer.Serialize(new { mode = new { id = mode.Id, slug = mode.Slug, display_name = mode.DisplayName }, nodes, edges });
-            var hash = Hash(snapshot); var version = (await db.ModeVersions.Where(x => x.AgentModeId == mode.Id).MaxAsync(x => (int?)x.Version, cancellationToken).ConfigureAwait(false) ?? 0) + 1;
-            db.ModeVersions.Add(new ModeVersionRecord { Id = Guid.NewGuid(), TenantId = mode.TenantId, WorkspaceId = mode.WorkspaceId, AgentModeId = mode.Id, Version = version, SnapshotJson = snapshot, TopologyHash = hash, Status = "published", Revision = 1, CreatedAt = now, CreatedByPrincipalId = scope.PrincipalId });
-            mode.Version = version; mode.Status = "published"; mode.Revision++; mode.UpdatedAt = now; mode.UpdatedByPrincipalId = scope.PrincipalId;
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false); await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new { id = mode.Id, kind = "mode", version, revision = mode.Revision, topology_hash = hash };
-        }
+            var agent = await db.AgentDefinitions.SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, ct).ConfigureAwait(false);
+            if (agent is not null)
+            {
+                await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                CheckDraft(agent.Status, agent.Revision, ifMatchRevision);
+                ValidateLayer(agent.Layer);
+                if (string.IsNullOrWhiteSpace(agent.DisplayName)) throw new InvalidDataException("Agent display name is required.");
+                var version = (await db.AgentVersions.Where(x => x.AgentDefinitionId == agent.Id).MaxAsync(x => (int?)x.Version, ct).ConfigureAwait(false) ?? 0) + 1;
+                var snapshot = JsonSerializer.Serialize(new { id = agent.Id, slug = agent.Slug, display_name = agent.DisplayName, layer = agent.Layer, role = agent.Role, source_kind = agent.SourceKind, provenance = ParseJson(agent.ProvenanceJson), base_prompt_pipeline_id = agent.BasePromptPipelineId, capabilities = ParseJson(agent.CapabilitiesJson), model_strategy = ParseJson(agent.ModelStrategyJson), tool_scope = ParseJson(agent.ToolScopeJson), system_prompt = agent.SystemPrompt, description = agent.Description, enabled = agent.Enabled });
+                var hash = Hash(snapshot);
+                db.AgentVersions.Add(new AgentVersionRecord { Id = Guid.NewGuid(), TenantId = agent.TenantId, WorkspaceId = agent.WorkspaceId, AgentDefinitionId = agent.Id, Version = version, Layer = agent.Layer, Role = agent.Role, SnapshotJson = snapshot, ContentHash = hash, ContentLength = Encoding.UTF8.GetByteCount(snapshot), Status = "published", Revision = 1, CreatedAt = now, CreatedByPrincipalId = scope.PrincipalId });
+                agent.Version = version; agent.Status = "published"; agent.Revision++; agent.UpdatedAt = now; agent.UpdatedByPrincipalId = scope.PrincipalId;
+                await db.SaveChangesAsync(ct).ConfigureAwait(false); await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return new { id = agent.Id, kind = "agent", version, revision = agent.Revision, content_hash = hash };
+            }
 
-        var pipeline = await db.PromptPipelines.SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, cancellationToken).ConfigureAwait(false);
-        if (pipeline is null) throw new KeyNotFoundException("Configuration entity was not found.");
-        CheckDraft(pipeline.Status, pipeline.Revision, ifMatchRevision);
-        var pipelineHash = Hash(pipeline.GraphJson); var pipelineVersion = (await db.PromptVersions.Where(x => x.PromptPipelineId == pipeline.Id).MaxAsync(x => (int?)x.Version, cancellationToken).ConfigureAwait(false) ?? 0) + 1;
-        db.PromptVersions.Add(new PromptVersionRecord { Id = Guid.NewGuid(), TenantId = pipeline.TenantId, WorkspaceId = pipeline.WorkspaceId, PromptPipelineId = pipeline.Id, Version = pipelineVersion, GraphJson = pipeline.GraphJson, ContentHash = pipelineHash, ContentLength = Encoding.UTF8.GetByteCount(pipeline.GraphJson), Status = "published", Revision = 1, CreatedAt = now, CreatedByPrincipalId = scope.PrincipalId });
-        pipeline.Version = pipelineVersion; pipeline.Status = "published"; pipeline.Revision++; pipeline.UpdatedAt = now; pipeline.UpdatedByPrincipalId = scope.PrincipalId;
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false); await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return new { id = pipeline.Id, kind = "prompt_pipeline", version = pipelineVersion, revision = pipeline.Revision, content_hash = pipelineHash };
+            var mode = await db.AgentModes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, ct).ConfigureAwait(false);
+            if (mode is not null)
+            {
+                // One publish implementation for modes: the editor endpoint, the tinadec_*
+                // tools and candidate promotion all go through AgentTopologyService, so the
+                // frozen snapshot, the GraphValidation gate and the warnings cannot diverge.
+                var published = await _topology.PublishAsync(mode.Id, ifMatchRevision, ct).ConfigureAwait(false);
+                if (!published.Ok)
+                    throw published.StatusCode == 404
+                        ? new KeyNotFoundException(published.Message ?? "Configuration entity was not found.")
+                        : new InvalidDataException($"[{published.Code}] {published.Message}");
+                return new { id = mode.Id, kind = "mode", version = published.Version, revision = published.Revision, topology_hash = published.TopologyHash };
+            }
+
+            var pipeline = await db.PromptPipelines.SingleOrDefaultAsync(x => x.Id == entityId && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId, ct).ConfigureAwait(false);
+            if (pipeline is null) throw new KeyNotFoundException("Configuration entity was not found.");
+            await using var pipelineTransaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            CheckDraft(pipeline.Status, pipeline.Revision, ifMatchRevision);
+            var pipelineHash = Hash(pipeline.GraphJson); var pipelineVersion = (await db.PromptVersions.Where(x => x.PromptPipelineId == pipeline.Id).MaxAsync(x => (int?)x.Version, ct).ConfigureAwait(false) ?? 0) + 1;
+            db.PromptVersions.Add(new PromptVersionRecord { Id = Guid.NewGuid(), TenantId = pipeline.TenantId, WorkspaceId = pipeline.WorkspaceId, PromptPipelineId = pipeline.Id, Version = pipelineVersion, GraphJson = pipeline.GraphJson, ContentHash = pipelineHash, ContentLength = Encoding.UTF8.GetByteCount(pipeline.GraphJson), Status = "published", Revision = 1, CreatedAt = now, CreatedByPrincipalId = scope.PrincipalId });
+            pipeline.Version = pipelineVersion; pipeline.Status = "published"; pipeline.Revision++; pipeline.UpdatedAt = now; pipeline.UpdatedByPrincipalId = scope.PrincipalId;
+            await db.SaveChangesAsync(ct).ConfigureAwait(false); await pipelineTransaction.CommitAsync(ct).ConfigureAwait(false);
+            return new { id = pipeline.Id, kind = "prompt_pipeline", version = pipelineVersion, revision = pipeline.Revision, content_hash = pipelineHash };
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<object> CreateAgentAsync(AgentConfigurationDbContext db, JsonElement input, TenantContext scope, DateTimeOffset now, CancellationToken ct)
     {
         var name = String(input, "display_name") ?? String(input, "name") ?? throw new ArgumentException("display_name is required.");
         var layer = (String(input, "layer") ?? "operation").Trim().ToLowerInvariant(); ValidateLayer(layer);
-        var row = new AgentDefinitionRecord { Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId, Slug = Slug(String(input, "slug") ?? name), DisplayName = name.Trim(), Layer = layer, Role = String(input, "role") ?? "", CapabilitiesJson = Raw(input, "capabilities") ?? "[]", ModelStrategyJson = Raw(input, "model_strategy"), ToolScopeJson = Raw(input, "tool_scope") ?? Raw(input, "allowed_tools") ?? "[]", Description = String(input, "description"), SystemPrompt = String(input, "system_prompt") ?? "", Status = "draft", Revision = 1, CreatedAt = now, UpdatedAt = now, CreatedByPrincipalId = scope.PrincipalId, UpdatedByPrincipalId = scope.PrincipalId };
-        db.AgentDefinitions.Add(row); await db.SaveChangesAsync(ct).ConfigureAwait(false); return new { id = row.Id, kind = "agent", slug = row.Slug, revision = row.Revision, status = row.Status };
+        var sourceKind = ValidateSourceKind(String(input, "source_kind"));
+        Guid? basePromptPipelineId = null;
+        if (input.TryGetProperty("base_prompt_pipeline_id", out var bpEl) && bpEl.ValueKind != JsonValueKind.Null)
+        {
+            if (bpEl.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(bpEl.GetString()))
+                basePromptPipelineId = null;
+            else if (Guid.TryParse(bpEl.GetString(), out var parsedBp) && parsedBp != Guid.Empty)
+                basePromptPipelineId = parsedBp;
+            else
+                throw new ArgumentException("base_prompt_pipeline_id must be a valid non-empty GUID or null.");
+        }
+        string? provenanceJson = null;
+        if (input.TryGetProperty("provenance", out var provEl) && provEl.ValueKind != JsonValueKind.Null)
+        {
+            if (provEl.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("provenance must be a JSON object or null.");
+            provenanceJson = provEl.GetRawText();
+            if (provenanceJson.Length > 4096)
+                throw new ArgumentException("provenance must be at most 4096 characters.");
+        }
+        var slug = Slug(String(input, "slug") ?? name);
+        var row = new AgentDefinitionRecord { Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId, Slug = slug, DisplayName = name.Trim(), Layer = layer, Role = String(input, "role") ?? "", BasePromptPipelineId = basePromptPipelineId, SourceKind = sourceKind, SourceKey = String(input, "source_key") ?? slug, ProvenanceJson = provenanceJson, CapabilitiesJson = Raw(input, "capabilities") ?? "[]", ModelStrategyJson = Raw(input, "model_strategy"), ToolScopeJson = Raw(input, "tool_scope") ?? Raw(input, "allowed_tools") ?? "[]", Description = String(input, "description"), SystemPrompt = String(input, "system_prompt") ?? "", Status = "draft", Revision = 1, CreatedAt = now, UpdatedAt = now, CreatedByPrincipalId = scope.PrincipalId, UpdatedByPrincipalId = scope.PrincipalId };
+        db.AgentDefinitions.Add(row); await db.SaveChangesAsync(ct).ConfigureAwait(false); return new { id = row.Id, kind = "agent", slug = row.Slug, source_kind = row.SourceKind, base_prompt_pipeline_id = row.BasePromptPipelineId, revision = row.Revision, status = row.Status };
     }
 
     private static async Task<object> CreateModeAsync(AgentConfigurationDbContext db, JsonElement input, TenantContext scope, DateTimeOffset now, CancellationToken ct)
     {
         var name = String(input, "display_name") ?? String(input, "name") ?? throw new ArgumentException("display_name is required.");
-        var row = new AgentModeRecord { Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId, Slug = Slug(String(input, "slug") ?? name), DisplayName = name.Trim(), Description = String(input, "description"), Status = "draft", Revision = 1, CreatedAt = now, UpdatedAt = now, CreatedByPrincipalId = scope.PrincipalId, UpdatedByPrincipalId = scope.PrincipalId };
-        db.AgentModes.Add(row); await db.SaveChangesAsync(ct).ConfigureAwait(false); return new { id = row.Id, kind = "mode", slug = row.Slug, revision = row.Revision, status = row.Status };
+        var orchestrationTier = GraphValidation.NormalizeOrchestrationTier(String(input, "orchestration_tier"));
+        var defaultOptionsJson = (input.TryGetProperty("default_options", out var defOpts)
+                || input.TryGetProperty("defaultOptions", out defOpts))
+            ? GraphValidation.NormalizeDefaultOptionsJson(defOpts, "mode")
+            : null;
+        var row = new AgentModeRecord { Id = Guid.NewGuid(), TenantId = scope.TenantId, WorkspaceId = scope.WorkspaceId, Slug = Slug(String(input, "slug") ?? name), DisplayName = name.Trim(), Description = String(input, "description"), OrchestrationTier = orchestrationTier, DefaultOptionsJson = defaultOptionsJson, Status = "draft", Revision = 1, CreatedAt = now, UpdatedAt = now, CreatedByPrincipalId = scope.PrincipalId, UpdatedByPrincipalId = scope.PrincipalId };
+        db.AgentModes.Add(row); await db.SaveChangesAsync(ct).ConfigureAwait(false); return new { id = row.Id, kind = "mode", slug = row.Slug, orchestration_tier = row.OrchestrationTier, revision = row.Revision, status = row.Status };
     }
 
     private static async Task<object> CreatePipelineAsync(AgentConfigurationDbContext db, JsonElement input, TenantContext scope, DateTimeOffset now, CancellationToken ct)
@@ -128,7 +155,15 @@ public sealed class AgentConfigurationService : IAgentConfigurationService
     public static void ValidateLayer(string? layer)
     {
         var normalized = layer?.Trim().ToLowerInvariant();
-        if (normalized is not "operation" and not "execution") throw new ArgumentException("Agent layer must be 'operation' or 'execution'; 'planning' is not allowed.", nameof(layer));
+        if (!AgentLayerNames.IsValid(normalized)) throw new ArgumentException("Agent layer must be 'operation' or 'execution'; 'planning' is not allowed.", nameof(layer));
+    }
+
+    public static string ValidateSourceKind(string? sourceKind)
+    {
+        if (string.IsNullOrWhiteSpace(sourceKind)) return "custom";
+        var normalized = sourceKind.Trim().ToLowerInvariant();
+        if (normalized is "custom" or "agent_generated") return normalized;
+        throw new ArgumentException("source_kind must be 'custom' or 'agent_generated'.", nameof(sourceKind));
     }
 
     private static void CheckDraft(string status, long actual, long expected)

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using TinadecCore.Abstractions.Ports;
@@ -81,15 +82,25 @@ internal sealed class FormalModeResolver : IFormalModeResolver
     }
 
     public Task<FormalModeRoster?> ResolveRosterAsync(Guid sessionId, CancellationToken ct = default) =>
-        ResolveRosterAsync(sessionId, modeVersionIdOverride: null, ct);
+        ResolveRosterAsync(sessionId, modeVersionIdOverride: null, interfaceLocale: null, ct);
 
     public Task<FormalModeRoster?> ResolveRosterForModeAsync(
         Guid sessionId,
         Guid modeVersionId,
         CancellationToken ct = default) =>
-        ResolveRosterAsync(sessionId, modeVersionId, ct);
+        ResolveRosterAsync(sessionId, modeVersionId, interfaceLocale: null, ct);
 
-    public async Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, CancellationToken cancellationToken = default)
+    public Task<FormalModeRoster?> ResolveRosterForModeAsync(
+        Guid sessionId,
+        Guid modeVersionId,
+        string? interfaceLocale,
+        CancellationToken ct = default) =>
+        ResolveRosterAsync(sessionId, modeVersionId, interfaceLocale, ct);
+
+    public Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, CancellationToken cancellationToken = default) =>
+        ResolveSpaceBaseAsync(sessionId, interfaceLocale: null, cancellationToken);
+
+    public async Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, string? interfaceLocale, CancellationToken cancellationToken = default)
     {
         var session = await _sessions.FindAsync(sessionId, cancellationToken).ConfigureAwait(false);
         if (session is null) return null;
@@ -114,9 +125,11 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                        join installation in cfg.AgentPackInstallations.AsNoTracking() on managed.InstallationId equals installation.Id
                        where managed.LogicalEntityId == candidate.ModeId && installation.Status != "active"
                        select managed.Id).AnyAsync(cancellationToken).ConfigureAwait(false)) continue;
-            var roster = await ResolveRosterForModeAsync(sessionId, candidate.Id, cancellationToken).ConfigureAwait(false);
+            var roster = await ResolveRosterForModeAsync(sessionId, candidate.Id, interfaceLocale, cancellationToken).ConfigureAwait(false);
             var root = roster?.Operation.FirstOrDefault(item => item.Id == roster.ConversationTemplateSlug);
-            if (roster is { HasDeclaredEdges: false } && root is { AllowedTools.Count: > 0 }
+            if (roster is { HasDeclaredEdges: false }
+                && root is not null
+                && root.AllowedTools.Any(tool => !CoreVirtualToolPolicy.IsTinadecConfig(tool))
                 && root.ResourceGrants.Any(grant => grant.Level == "write")) return roster;
         }
         return null;
@@ -125,6 +138,7 @@ internal sealed class FormalModeResolver : IFormalModeResolver
     private async Task<FormalModeRoster?> ResolveRosterAsync(
         Guid sessionId,
         Guid? modeVersionIdOverride,
+        string? interfaceLocale,
         CancellationToken ct)
     {
         var sess = await _sessions.FindAsync(sessionId, ct).ConfigureAwait(false);
@@ -147,6 +161,13 @@ internal sealed class FormalModeResolver : IFormalModeResolver
             var nodes = ParseModeSnapshot(mv);
             var envelopes = ParseBindingEnvelopes(mv);
             var runtimePolicy = ParseRuntimePolicy(mv);
+            var modeInstructions = ParseModeInstructions(mv);
+            var orchestrationTier = ParseOrchestrationTier(mv);
+            var (defaultOptions, isLegacyCanvasContextOnly) = ParseDefaultOptionsWithLegacyFallback(mv, runtimePolicy);
+            var (modeSlug, modeDisplayName) = ParseModeIdentity(mv, interfaceLocale);
+            var isPackManaged = await cfg.AgentPackManagedResources.AsNoTracking()
+                .AnyAsync(m => m.TenantId == sess.TenantId && m.WorkspaceId == sess.WorkspaceId && m.ResourceKind == "mode" && m.LogicalEntityId == mv.AgentModeId, ct)
+                .ConfigureAwait(false);
             var policyTools = CorrectionRuntimePolicy.IsStructuredInvestigation(runtimePolicy)
                 ? new[] { CoreVirtualToolPolicy.CorrectionTraceToolId }
                 : [];
@@ -211,8 +232,15 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                         || promptVersion.PromptPipelineId != promptPipelineId
                         || !string.Equals(promptVersion.Status, "published", StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException($"Mode node '{node.NodeKey}' does not reference a published PromptVersion owned by its prompt pipeline.");
-                    VerifyHash(promptVersion.GraphJson, promptVersion.ContentHash, node.PromptVersionHash, $"PromptVersion '{promptVersion.Id}'");
-                    promptGraph = promptVersion.GraphJson;
+                    // The pack installer hashes graph + overlay (AgentPackService.PublishPromptPipelineAsync):
+                    // content is GraphJson alone when no i18n overlay exists, GraphJson + "\n" + I18nJson
+                    // otherwise. Manual prompt-version writers never set an overlay, so the same rule
+                    // covers both conventions — verifying GraphJson alone breaks every localized pack.
+                    var promptBody = promptVersion.I18nJson is null
+                        ? promptVersion.GraphJson
+                        : promptVersion.GraphJson + "\n" + promptVersion.I18nJson;
+                    VerifyHash(promptBody, promptVersion.ContentHash, node.PromptVersionHash, $"PromptVersion '{promptVersion.Id}'");
+                    promptGraph = LocalizePromptGraph(promptVersion.GraphJson, promptVersion.I18nJson, interfaceLocale);
                 }
                 else if (node.PromptPipelineId is not null || !string.IsNullOrWhiteSpace(node.PromptVersionHash))
                 {
@@ -223,7 +251,7 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                 var modelStrategyJson = node.ModelStrategyOverrideJson ?? RawJson(agent, "model_strategy", "{\"kind\":\"inherit\"}");
                 var modelStrategySource = node.ModelStrategyOverrideJson is null ? "agent_version" : "mode_node_override";
                 var effectiveTools = node.EffectiveTools;
-                var systemPrompt = OptionalString(agent, "system_prompt") ?? string.Empty;
+                var systemPrompt = LocalizedString(agent, "system_prompt", interfaceLocale) ?? string.Empty;
                 var enabled = OptionalBoolean(agent, "enabled") ?? true;
                 if (bindings.TryGetValue(node.AgentDefinitionId, out var binding))
                 {
@@ -251,7 +279,7 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                     ReadStringArray(agent, "capabilities"))
                 {
                     SystemPrompt = systemPrompt,
-                    Description = OptionalString(agent, "description"),
+                    Description = LocalizedString(agent, "description", interfaceLocale),
                     Enabled = enabled,
                     Order = order
                 });
@@ -312,7 +340,11 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                     item.Node.AgentVersionId,
                     item.Node.AgentVersionHash)
                 {
-                    SystemPrompt = item.SystemPrompt,
+                    // Team instructions belong to the collaboration identity only:
+                    // workers receive their task brief, not the team's routing rules.
+                    SystemPrompt = isConversation && modeInstructions is { Length: > 0 } collaboration
+                        ? (string.IsNullOrEmpty(item.SystemPrompt) ? collaboration : item.SystemPrompt + "\n\n" + collaboration)
+                        : item.SystemPrompt,
                     Description = item.Description,
                     Triggers = item.Node.RelationshipSubscriptions is { Count: > 0 } subscriptions ? subscriptions : null,
                     AllowedDispatchTargets = item.Node.RelationshipDispatchTargets,
@@ -331,18 +363,8 @@ internal sealed class FormalModeResolver : IFormalModeResolver
             }
             if (operation.Count == 0)
                 throw new InvalidDataException($"Published agent mode '{mv.AgentModeId}' has no operation-layer agent.");
-            // The execution layer is optional only for the free_form shape: no
-            // declared edges and a conversation identity that holds spawn authority
-            // (it builds its workers itself instead of dispatching a declared
-            // roster). Anything else without execution agents is a broken topology.
-            if (execution.Count == 0 && !(edges.Count == 0 && conversationSpawnAuthority))
-                throw new InvalidDataException($"Published agent mode '{mv.AgentModeId}' has no execution-layer agent.");
-
-            var graphNodes = resolved
-                .Select(item => new DeclaredGraphNode(item.Node.NodeKey, item.Slug, item.Layer))
-                .ToArray();
             var spawnable = (await ResolveSpawnableTemplatesAsync(
-                    cfg, mv, nodes, sess.TenantId, sess.WorkspaceId, envelopes, ct).ConfigureAwait(false))
+                    cfg, mv, nodes, sess.TenantId, sess.WorkspaceId, envelopes, interfaceLocale, ct).ConfigureAwait(false))
                 .Select(template => policyTools.Length == 0
                     ? template
                     : template with
@@ -354,16 +376,41 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                     })
                 .ToArray();
 
+            // The execution layer is optional for solo_dispatch / free_form modes (or when
+            // the conversation identity holds real workspace tools or spawnable templates).
+            var conversationHasWorkspaceTools = operation.Any(op =>
+                op.DirectUserOutput && op.AllowedTools.Any(tool => !CoreVirtualToolPolicy.IsTinadecConfig(tool)));
+            var allowsEmptyExecution = (edges.Count == 0 && (conversationSpawnAuthority || spawnable.Length > 0))
+                || conversationHasWorkspaceTools
+                || orchestrationTier is "solo_dispatch" or "free_form";
+            if (execution.Count == 0 && !allowsEmptyExecution)
+                throw new InvalidDataException($"Published agent mode '{mv.AgentModeId}' has no execution-layer agent.");
+
+            var graphNodes = resolved
+                .Select(item => new DeclaredGraphNode(item.Node.NodeKey, item.Slug, item.Layer)
+                {
+                    AllowedDispatchTargets = item.Node.RelationshipDispatchTargets,
+                    AgentTypes = item.Node.RelationshipAgentTypes is { Count: > 0 } types ? types : null
+                })
+                .ToArray();
+
             return new FormalModeRoster(operation, execution, mv.Id, mv.Version, mv.TopologyHash, $"mode:{mv.AgentModeId}:{mv.Version}")
             {
                 AgentModeId = mv.AgentModeId,
+                ModeSlug = modeSlug,
+                ModeDisplayName = modeDisplayName,
+                OrchestrationTier = orchestrationTier,
+                DefaultOptions = defaultOptions,
+                IsLegacyCanvasContextOnly = isLegacyCanvasContextOnly,
+                IsPackManaged = isPackManaged,
                 Edges = edges,
                 HasDeclaredEdges = edges.Count > 0,
                 GraphNodes = graphNodes,
                 ConversationNodeKey = conversationNodeKey,
                 ConversationTemplateSlug = conversationSlug,
                 SpawnableTemplates = spawnable,
-                RuntimePolicy = runtimePolicy
+                RuntimePolicy = runtimePolicy,
+                ModeInstructions = modeInstructions
             };
         }
         catch (Exception ex)
@@ -387,6 +434,7 @@ internal sealed class FormalModeResolver : IFormalModeResolver
         Guid tenantId,
         Guid workspaceId,
         BindingEnvelopes envelopes,
+        string? interfaceLocale,
         CancellationToken ct)
     {
         var slugs = nodes
@@ -443,12 +491,76 @@ internal sealed class FormalModeResolver : IFormalModeResolver
                 ReadStringArray(agent, "capabilities"))
             {
                 ResourceGrants = envelopes.TemplateGrants.TryGetValue(slug, out var grants) ? grants : [],
-                Description = OptionalString(agent, "description"),
-                SystemPrompt = OptionalString(agent, "system_prompt"),
+                Description = LocalizedString(agent, "description", interfaceLocale),
+                SystemPrompt = LocalizedString(agent, "system_prompt", interfaceLocale),
                 AllowedDispatchTargets = ReadStringArray(agent, "allowed_dispatch_targets") is { Count: > 0 } targets ? targets : null
             });
         }
         return result.OrderBy(item => item.Slug, StringComparer.Ordinal).ToArray();
+    }
+
+    /// <summary>
+    /// Reads a field from a version snapshot, preferring the frozen locale's
+    /// overlay. Partial overlays and missing locales fall back to the base value,
+    /// never to a raw key.
+    /// </summary>
+    private static string? LocalizedString(JsonElement source, string field, string? interfaceLocale)
+    {
+        if (string.IsNullOrWhiteSpace(interfaceLocale)) return OptionalString(source, field);
+        if (!source.TryGetProperty("i18n", out var i18n) || i18n.ValueKind != JsonValueKind.Object)
+            return OptionalString(source, field);
+        foreach (var locale in RunLocaleResolver.FallbackChain(interfaceLocale))
+        {
+            if (i18n.TryGetProperty(locale, out var overlay)
+                && overlay.ValueKind == JsonValueKind.Object
+                && OptionalString(overlay, field) is { Length: > 0 } localized)
+                return localized;
+        }
+        return OptionalString(source, field);
+    }
+
+    /// <summary>
+    /// Applies localized prompt templates to the frozen graph. Only node content
+    /// is replaced; ids, edges and every other graph member stay authoritative.
+    /// </summary>
+    private static string LocalizePromptGraph(string graphJson, string? i18nJson, string? interfaceLocale)
+    {
+        if (string.IsNullOrWhiteSpace(i18nJson) || string.IsNullOrWhiteSpace(interfaceLocale))
+            return graphJson;
+        try
+        {
+            var i18n = JsonNode.Parse(i18nJson);
+            JsonObject? templates = null;
+            foreach (var locale in RunLocaleResolver.FallbackChain(interfaceLocale))
+            {
+                if (i18n?[locale]?["templates"] is JsonObject candidate)
+                {
+                    templates = candidate;
+                    break;
+                }
+            }
+            var graph = JsonNode.Parse(graphJson);
+            if (templates is null || graph?["nodes"] is not JsonArray nodes)
+                return graphJson;
+
+            foreach (var node in nodes)
+            {
+                if (node is not JsonObject item) continue;
+                var id = item["id"]?.GetValue<string>();
+                if (id is null || !templates.TryGetPropertyValue(id, out var content) || content is null) continue;
+                if (item["config"] is not JsonObject config)
+                {
+                    config = new JsonObject();
+                    item["config"] = config;
+                }
+                config["content"] = content.DeepClone();
+            }
+            return graph.ToJsonString();
+        }
+        catch (JsonException)
+        {
+            return graphJson;
+        }
     }
 
     /// <summary>
@@ -539,23 +651,23 @@ internal sealed class FormalModeResolver : IFormalModeResolver
         return new BindingEnvelopes(nodeGrants, nodeCapabilities, templateGrants, templateToolFaces);
     }
 
-    private static CorrectionRuntimePolicyDto? ParseRuntimePolicy(ModeVersionRecord version)
+    private static ModeRuntimePolicyDto? ParseRuntimePolicy(ModeVersionRecord version)
     {
         if (string.IsNullOrWhiteSpace(version.SnapshotJson)) return null;
         using var document = JsonDocument.Parse(version.SnapshotJson);
         if (!document.RootElement.TryGetProperty("runtime_policy", out var element)
             || element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
             return null;
-        CorrectionRuntimePolicyDto? policy;
+        ModeRuntimePolicyDto? policy;
         try
         {
-            policy = element.Deserialize<CorrectionRuntimePolicyDto>();
+            policy = element.Deserialize<ModeRuntimePolicyDto>();
         }
         catch (JsonException exception)
         {
             throw new InvalidDataException("Mode runtime_policy is invalid.", exception);
         }
-        if (CorrectionRuntimePolicy.Validate(policy) is { } error)
+        if (ModeRuntimePolicyRegistry.Validate(policy) is { } error)
             throw new InvalidDataException(error);
         return policy;
     }
@@ -587,6 +699,228 @@ internal sealed class FormalModeResolver : IFormalModeResolver
             throw new InvalidDataException("Resource grant prefixes must not escape the workspace root ('..' is not allowed).");
         return prefix.Length == 0 ? string.Empty : prefix.EndsWith('/') ? prefix : prefix + "/";
     }
+
+    /// <summary>
+    /// Reads the optional team-level collaboration instructions from the frozen
+    /// snapshot. Snapshots published before the field existed simply omit it.
+    /// </summary>
+    private static string? ParseModeInstructions(ModeVersionRecord version)
+    {
+        if (string.IsNullOrWhiteSpace(version.SnapshotJson)) return null;
+        using var document = JsonDocument.Parse(version.SnapshotJson);
+        if (!document.RootElement.TryGetProperty("instructions", out var element)
+            || element.ValueKind != JsonValueKind.String)
+            return null;
+        var text = element.GetString();
+        return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+    }
+
+    private static (string? Slug, string? DisplayName) ParseModeIdentity(ModeVersionRecord version, string? interfaceLocale)
+    {
+        if (string.IsNullOrWhiteSpace(version.SnapshotJson)) return (null, null);
+        using var document = JsonDocument.Parse(version.SnapshotJson);
+        if (!document.RootElement.TryGetProperty("mode", out var modeEl) || modeEl.ValueKind != JsonValueKind.Object)
+            return (null, null);
+        var slug = OptionalString(modeEl, "slug");
+        var displayName = LocalizedString(modeEl, "display_name", interfaceLocale) ?? OptionalString(modeEl, "display_name");
+        return (slug, displayName);
+    }
+
+    private static string? ParseOrchestrationTier(ModeVersionRecord version)
+    {
+        if (string.IsNullOrWhiteSpace(version.SnapshotJson)) return null;
+        using var document = JsonDocument.Parse(version.SnapshotJson);
+        if (!document.RootElement.TryGetProperty("orchestration_tier", out var element)
+            || element.ValueKind != JsonValueKind.String)
+            return null;
+        var text = element.GetString()?.Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (text == "solo") return "solo_dispatch";
+        return text is "solo_dispatch" or "free_form" or "self_dispatch" or "deterministic"
+            ? text
+            : throw new InvalidDataException($"Mode snapshot declares unsupported orchestration_tier '{text}'.");
+    }
+
+    internal static SpaceRunOptions? ParseDefaultOptions(ModeVersionRecord version, ModeRuntimePolicyDto? runtimePolicy = null) =>
+        ParseDefaultOptionsWithLegacyFallback(version, runtimePolicy).Options;
+
+    internal static (SpaceRunOptions? Options, bool IsLegacyCanvasOnly) ParseDefaultOptionsWithLegacyFallback(
+        ModeVersionRecord version,
+        ModeRuntimePolicyDto? runtimePolicy = null)
+    {
+        if (string.IsNullOrWhiteSpace(version.SnapshotJson)) return (null, false);
+        using var document = JsonDocument.Parse(version.SnapshotJson);
+        var root = document.RootElement;
+
+        SpaceRunOptions? defaultOptions = null;
+        var hasExplicitDefaultOptions = root.TryGetProperty("default_options", out var element)
+            && element.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined);
+        if (hasExplicitDefaultOptions)
+        {
+            if (element.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Mode snapshot default_options must be an object.");
+            try
+            {
+                defaultOptions = SpaceRunOptionsJson.Parse(element, rejectUnknownFields: false);
+            }
+            catch (JsonException exception)
+            {
+                throw new InvalidDataException("Mode snapshot default_options is invalid.", exception);
+            }
+            ValidateDefaultOptionsSnapshot(defaultOptions);
+        }
+
+        // Read-only backward-compatible fallback for historical modes that persisted
+        // context_strategy / context_advanced under canvas_layout before default_options carried them.
+        if (!root.TryGetProperty("canvas_layout", out var canvasLayout) || canvasLayout.ValueKind != JsonValueKind.Object)
+        {
+            return (defaultOptions, false);
+        }
+
+        var settings = runtimePolicy?.Settings;
+        string? legacyStrategy = null;
+        if (defaultOptions?.ContextStrategy is null && !RuntimeSettingsHasString(settings, "context_strategy"))
+        {
+            var rawStrategy = OptionalString(canvasLayout, "context_strategy") ?? OptionalString(canvasLayout, "contextStrategy");
+            var normalizedStrategy = rawStrategy?.Trim().ToLowerInvariant();
+            if (normalizedStrategy is "direct" or "managed" or "deep_curator")
+                legacyStrategy = normalizedStrategy;
+        }
+
+        ContextPolicyParamsOverride? legacyAdvanced = null;
+        if ((canvasLayout.TryGetProperty("context_advanced", out var legacyAdvEl)
+                || canvasLayout.TryGetProperty("contextAdvanced", out legacyAdvEl))
+            && legacyAdvEl.ValueKind == JsonValueKind.Object)
+        {
+            legacyAdvanced = ParseLegacyCanvasAdvanced(legacyAdvEl);
+        }
+
+        var baseAdv = defaultOptions?.ContextAdvanced;
+        var mergedAdvanced = ContextPolicyParamsOverride.Normalize(new ContextPolicyParamsOverride(
+            RecallFidelity: baseAdv?.RecallFidelity
+                ?? (RuntimeSettingsHasString(settings, "recall_fidelity", "recall_policy") ? null : legacyAdvanced?.RecallFidelity),
+            CompactionTriggerRatio: baseAdv?.CompactionTriggerRatio
+                ?? (RuntimeSettingsHasNumber(settings, "compaction_trigger_ratio") ? null : legacyAdvanced?.CompactionTriggerRatio),
+            RecentMessageLimit: baseAdv?.RecentMessageLimit
+                ?? (RuntimeSettingsHasNumber(settings, "recent_message_limit") ? null : legacyAdvanced?.RecentMessageLimit),
+            AllowCrossSessionRecall: baseAdv?.AllowCrossSessionRecall
+                ?? (RuntimeSettingsHasBoolean(settings, "allow_cross_session_recall") ? null : legacyAdvanced?.AllowCrossSessionRecall),
+            EvolutionMode: baseAdv?.EvolutionMode
+                ?? (RuntimeSettingsHasString(settings, "evolution_mode", "memory_evolution_mode") ? null : legacyAdvanced?.EvolutionMode),
+            CoreMarkdownMaxTokens: baseAdv?.CoreMarkdownMaxTokens
+                ?? (RuntimeSettingsHasNumber(settings, "core_markdown_max_tokens") ? null : legacyAdvanced?.CoreMarkdownMaxTokens)));
+
+        var mergedStrategy = defaultOptions?.ContextStrategy ?? legacyStrategy;
+
+        if (defaultOptions is not null)
+        {
+            return (SpaceRunOptions.Normalize(defaultOptions with
+            {
+                ContextStrategy = mergedStrategy,
+                ContextAdvanced = mergedAdvanced
+            }), false);
+        }
+
+        if (mergedStrategy is not null || mergedAdvanced is not null)
+        {
+            return (SpaceRunOptions.Normalize(new SpaceRunOptions(
+                ContextStrategy: mergedStrategy,
+                ContextAdvanced: mergedAdvanced)), true);
+        }
+
+        return (null, false);
+    }
+
+    private static void ValidateDefaultOptionsSnapshot(SpaceRunOptions options)
+    {
+        if (options.ContextStrategy is { } strategy && strategy is not ("direct" or "managed" or "deep_curator"))
+            throw new InvalidDataException($"Mode snapshot default_options declares unsupported context_strategy '{strategy}'.");
+        if (options.ContextAdvanced is { } adv)
+        {
+            if (adv.RecallFidelity is { } fidelity && fidelity is not ("summary_only" or "balanced" or "verbatim_first"))
+                throw new InvalidDataException($"Mode snapshot default_options declares unsupported recall_fidelity '{fidelity}'.");
+            if (adv.CompactionTriggerRatio is { } ratio && (double.IsNaN(ratio) || double.IsInfinity(ratio) || ratio is < 0.40 or > 0.95))
+                throw new InvalidDataException("Mode snapshot default_options compaction_trigger_ratio must be between 0.40 and 0.95.");
+            if (adv.RecentMessageLimit is { } limit && limit is < 4 or > 200)
+                throw new InvalidDataException("Mode snapshot default_options recent_message_limit must be between 4 and 200.");
+            if (adv.CoreMarkdownMaxTokens is { } maxTokens && maxTokens is < 256 or > 8000)
+                throw new InvalidDataException("Mode snapshot default_options core_markdown_max_tokens must be between 256 and 8000.");
+            if (adv.EvolutionMode is { } evolution && evolution is not ("auto_evolve" or "candidate_only"))
+                throw new InvalidDataException($"Mode snapshot default_options declares unsupported evolution_mode '{evolution}'.");
+        }
+    }
+
+    private static ContextPolicyParamsOverride? ParseLegacyCanvasAdvanced(JsonElement element)
+    {
+        var rawFidelity = (OptionalString(element, "recall_fidelity") ?? OptionalString(element, "recallFidelity"))?.Trim().ToLowerInvariant();
+        var fidelity = rawFidelity is "summary_only" or "balanced" or "verbatim_first" ? rawFidelity : null;
+
+        double? ratio = null;
+        if ((element.TryGetProperty("compaction_trigger_ratio", out var ratioEl)
+                || element.TryGetProperty("compactionTriggerRatio", out ratioEl))
+            && ratioEl.ValueKind == JsonValueKind.Number
+            && ratioEl.TryGetDouble(out var parsedRatio)
+            && !double.IsNaN(parsedRatio) && !double.IsInfinity(parsedRatio)
+            && parsedRatio is >= 0.40 and <= 0.95)
+        {
+            ratio = parsedRatio;
+        }
+
+        int? limit = null;
+        if ((element.TryGetProperty("recent_message_limit", out var limitEl)
+                || element.TryGetProperty("recentMessageLimit", out limitEl))
+            && limitEl.ValueKind == JsonValueKind.Number
+            && limitEl.TryGetInt32(out var parsedLimit)
+            && parsedLimit is >= 4 and <= 200)
+        {
+            limit = parsedLimit;
+        }
+
+        var crossSession = OptionalBoolean(element, "allow_cross_session_recall")
+            ?? OptionalBoolean(element, "allowCrossSessionRecall");
+
+        var rawEvolution = (OptionalString(element, "evolution_mode") ?? OptionalString(element, "evolutionMode"))?.Trim().ToLowerInvariant();
+        var evolution = rawEvolution is "auto_evolve" or "candidate_only" ? rawEvolution : null;
+
+        int? maxTokens = null;
+        if ((element.TryGetProperty("core_markdown_max_tokens", out var tokensEl)
+                || element.TryGetProperty("coreMarkdownMaxTokens", out tokensEl))
+            && tokensEl.ValueKind == JsonValueKind.Number
+            && tokensEl.TryGetInt32(out var parsedTokens)
+            && parsedTokens is >= 256 and <= 8000)
+        {
+            maxTokens = parsedTokens;
+        }
+
+        return ContextPolicyParamsOverride.Normalize(new ContextPolicyParamsOverride(
+            RecallFidelity: fidelity,
+            CompactionTriggerRatio: ratio,
+            RecentMessageLimit: limit,
+            AllowCrossSessionRecall: crossSession,
+            EvolutionMode: evolution,
+            CoreMarkdownMaxTokens: maxTokens));
+    }
+
+    private static bool RuntimeSettingsHasString(JsonElement? settings, params string[] keys)
+    {
+        if (settings is not { ValueKind: JsonValueKind.Object } obj) return false;
+        foreach (var key in keys)
+        {
+            if (obj.TryGetProperty(key, out var val) && val.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(val.GetString()))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool RuntimeSettingsHasNumber(JsonElement? settings, string key) =>
+        settings is { ValueKind: JsonValueKind.Object } obj
+        && obj.TryGetProperty(key, out var val)
+        && val.ValueKind == JsonValueKind.Number;
+
+    private static bool RuntimeSettingsHasBoolean(JsonElement? settings, string key) =>
+        settings is { ValueKind: JsonValueKind.Object } obj
+        && obj.TryGetProperty(key, out var val)
+        && val.ValueKind is JsonValueKind.True or JsonValueKind.False;
 
     private static IReadOnlyList<ModeNodeSnapshot> ParseModeSnapshot(ModeVersionRecord version)
     {

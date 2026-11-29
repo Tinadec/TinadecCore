@@ -8,8 +8,7 @@ namespace TinadecCore.DmaEA;
 
 /// <summary>
 /// Execution-layer model adapter. It deliberately exposes declaration-only tools
-/// and returns model function calls to the durable run engine instead of invoking
-/// them through MAF's automatic function-invocation pipeline.
+/// and returns model function calls to the durable run engine for dispatch.
 /// </summary>
 public sealed class ExecutionAgent
 {
@@ -49,6 +48,10 @@ public sealed class ExecutionAgent
     /// No tool function has an implementation delegate, so the caller remains the
     /// sole authority for checkpointing, policy, approval, and dispatch.
     /// </summary>
+    /// <param name="fullResults">
+    /// Full text of results the checkpoint keeps only a head of (<see cref="WorkerToolTurn.ResultOnExecution"/>),
+    /// keyed by call id. A turn missing here is sent as stored.
+    /// </param>
     public async Task<WorkerModelTurn> GetNextTurnAsync(
         DmaeaRunContext ctx,
         AgentDefinition agent,
@@ -58,7 +61,9 @@ public sealed class ExecutionAgent
         string? assembledInstructions,
         int maxHistoryMessages,
         CancellationToken ct,
-        IReadOnlyList<WorkerInterruption>? interruptions = null)
+        IReadOnlyList<WorkerInterruption>? interruptions = null,
+        IMessageAttachmentStore? attachments = null,
+        IReadOnlyDictionary<string, string>? fullResults = null)
     {
         var resolved = await _chatClients.ResolveChatAsync(agent.ModelRoutePurpose ?? "chat", ct).ConfigureAwait(false);
         if (!resolved.IsAvailable)
@@ -91,7 +96,7 @@ public sealed class ExecutionAgent
             AllowMultipleToolCalls = true,
             // A worker turn carries both its tool calls and its summary text; the
             // provider default truncated them the same way it truncated the planner.
-            MaxOutputTokens = Maf18RuntimeAdapter.DefaultMaxOutputTokens
+            MaxOutputTokens = HarnessRuntimeAdapter.DefaultMaxOutputTokens
         };
         if (tools.Count != 0)
         {
@@ -100,10 +105,38 @@ public sealed class ExecutionAgent
                 .ToList();
         }
 
-        var conversation = await BuildConversationAsync(ctx.UserGoal, history, interruptions ?? [], maxHistoryMessages, ct).ConfigureAwait(false);
+        var imageInput = attachments is null
+            ? AttachmentImageInput.Empty
+            : await AttachmentImageParts.BuildWithRecentContextAsync(attachments, ctx.SessionId, ctx.TriggerMessageId, resolved, ct).ConfigureAwait(false);
+        var deliveredIds = new List<Guid>(imageInput.DeliveredAttachmentIds);
+        var conversation = await BuildConversationAsync(
+            ctx.UserGoal + imageInput.PromptSuffix,
+            history,
+            interruptions ?? [],
+            maxHistoryMessages,
+            ct,
+            imageInput.Parts,
+            fullResults,
+            resolved,
+            attachments,
+            ctx.SessionId,
+            imageInput.TotalBytes,
+            deliveredIds).ConfigureAwait(false);
         var response = await (await _chatClients.CreateAsync(resolved, ct).ConfigureAwait(false))
             .GetResponseAsync(conversation, options, ct)
             .ConfigureAwait(false);
+        if (attachments is not null && deliveredIds.Count > 0)
+        {
+            try
+            {
+                await attachments.MarkDeliveredAsync(deliveredIds.Distinct().ToArray(), ctx.RunId, DateTimeOffset.UtcNow, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(ex, "Could not persist attachment delivery receipt for run {RunId}.", ctx.RunId);
+            }
+        }
         var messages = response.Messages.Count != 0
             ? response.Messages.ToList()
             : [new ChatMessage(ChatRole.Assistant, response.Text ?? string.Empty)];
@@ -146,17 +179,30 @@ public sealed class ExecutionAgent
                 .Select(message => ModelOutputText.AnswerText(message.Text))
                 .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? string.Empty;
         }
-        return new WorkerModelTurn(true, text, calls, null, Maf18RuntimeAdapter.NormalizeUsage(response.Usage));
+        return new WorkerModelTurn(true, text, calls, null, HarnessRuntimeAdapter.NormalizeUsage(response.Usage));
     }
 
-    private static async Task<IReadOnlyList<ChatMessage>> BuildConversationAsync(
+    internal static async Task<IReadOnlyList<ChatMessage>> BuildConversationAsync(
         string goal,
         IReadOnlyList<WorkerToolTurn> history,
         IReadOnlyList<WorkerInterruption> interruptions,
         int maxHistoryMessages,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<AIContent>? goalParts = null,
+        IReadOnlyDictionary<string, string>? fullResults = null,
+        ChatResolution? resolution = null,
+        IMessageAttachmentStore? attachments = null,
+        Guid sessionId = default,
+        long initialImageBytes = 0,
+        List<Guid>? deliveredAttachmentIds = null)
     {
         var messages = new List<ChatMessage>();
+        var effectiveResolution = resolution ?? new ChatResolution { IsAvailable = true, SupportsImageInput = false };
+        var maxImagesPerTurn = Math.Max(1, effectiveResolution.MaxImagesPerTurn);
+        var usedImages = goalParts?.OfType<DataContent>().Count() ?? 0;
+        var usedImageBytes = Math.Max(0, initialImageBytes);
+        var recentVisualWindowStart = Math.Max(0, history.Count - 4);
+
         // A round the user cut off sits in the transcript where it happened: what the worker had
         // said so far, then what the user sent. Only ever between whole tool rounds, never between a
         // call and its result.
@@ -181,20 +227,64 @@ public sealed class ExecutionAgent
             messages.Add(new ChatMessage(ChatRole.Assistant, assistantContents));
             if (!string.IsNullOrWhiteSpace(turn.ResultJson))
             {
+                var result = turn.ResultOnExecution && fullResults?.GetValueOrDefault(turn.CallId) is { } full ? full : turn.ResultJson;
+                IReadOnlyList<AIContent> toolVisualParts = [];
+                if (index >= recentVisualWindowStart)
+                {
+                    var remainingSlots = Math.Max(0, maxImagesPerTurn - usedImages);
+                    var remainingBytes = Math.Max(0, AttachmentImageParts.MaxTotalBytesPerTurn - usedImageBytes);
+                    var extracted = await AttachmentImageParts.ExtractToolResultImagesAsync(
+                        turn.ToolId,
+                        result,
+                        effectiveResolution,
+                        attachments,
+                        sessionId,
+                        remainingSlots,
+                        remainingBytes,
+                        cancellationToken).ConfigureAwait(false);
+                    result = extracted.SanitizedResultJson;
+                    if (!string.IsNullOrWhiteSpace(extracted.PromptNote))
+                    {
+                        result = ModelFacingResult(result) + "\n" + extracted.PromptNote;
+                    }
+                    if (extracted.Parts.Count > 0)
+                    {
+                        toolVisualParts = extracted.Parts;
+                        usedImages += extracted.Parts.OfType<DataContent>().Count();
+                        usedImageBytes += extracted.Parts.OfType<DataContent>().Sum(dc => (long)dc.Data.Length);
+                    }
+                    if (deliveredAttachmentIds is not null && extracted.DeliveredAttachmentIds.Count > 0)
+                    {
+                        deliveredAttachmentIds.AddRange(extracted.DeliveredAttachmentIds);
+                    }
+                }
+
                 messages.Add(new ChatMessage(ChatRole.Tool,
                 [
-                    new FunctionResultContent(turn.CallId, ModelFacingResult(turn.ResultJson))
+                    new FunctionResultContent(turn.CallId, ModelFacingResult(result))
                 ]));
+
+                if (toolVisualParts.Count > 0)
+                {
+                    messages.Add(new ChatMessage(
+                        ChatRole.User,
+                        [new TextContent(VisualOutputLabel(turn.ToolId, turn.CallId)), .. toolVisualParts]));
+                }
             }
             AddInterruptions(++index);
         }
         AddInterruptions(int.MaxValue);
-        return await Maf18RuntimeAdapter.CompactWorkerConversationAsync(
-            new ChatMessage(ChatRole.User, goal),
+        var goalMessage = goalParts is { Count: > 0 }
+            ? new ChatMessage(ChatRole.User, [new TextContent(goal), .. goalParts])
+            : new ChatMessage(ChatRole.User, goal);
+        return await HarnessRuntimeAdapter.CompactWorkerConversationAsync(
+            goalMessage,
             messages,
             maxHistoryMessages,
             cancellationToken).ConfigureAwait(false);
     }
+
+    internal static string VisualOutputLabel(string tool, string callId) => $"[Visual output from tool '{tool}' (call {callId})]";
 
     /// <summary>What the worker reads after a round the user cut off (hard insert, todo D2).</summary>
     internal static string InterruptionNote(WorkerInterruption interruption) =>
@@ -329,4 +419,13 @@ public sealed class WorkerToolTurn
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ToolSuccess { get; set; }
+
+    /// <summary>
+    /// True when the result was too large to keep inline: <see cref="ResultJson"/> then holds a
+    /// bounded head and the full text stays on the execution row (<see cref="ExecutionId"/>), which
+    /// is where the worker conversation reads it from. Every checkpoint save rewrites every turn,
+    /// so a full copy here made each later save cost the sum of all results so far.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ResultOnExecution { get; set; }
 }

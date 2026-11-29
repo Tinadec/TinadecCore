@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace TinadecCore.Contracts.Dtos;
@@ -5,9 +6,10 @@ namespace TinadecCore.Contracts.Dtos;
 /// <summary>
 /// The declared, versioned runtime behavior of a mode. It is intentionally
 /// separate from agent capabilities: agent capabilities authorize work, while a
-/// runtime policy selects a host-owned workflow.
+/// runtime policy selects a host-owned workflow. The shape stays compatible with
+/// the original correction-only policy: <c>settings</c> is omitted when absent.
 /// </summary>
-public sealed class CorrectionRuntimePolicyDto
+public sealed class ModeRuntimePolicyDto
 {
     [JsonPropertyName("kind")]
     public string Kind { get; init; } = string.Empty;
@@ -17,6 +19,49 @@ public sealed class CorrectionRuntimePolicyDto
 
     [JsonPropertyName("features")]
     public IReadOnlyList<string> Features { get; init; } = [];
+
+    [JsonPropertyName("settings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? Settings { get; init; }
+}
+
+/// <summary>
+/// Registry projection used by the mode editor: the complete feature allow-list,
+/// the minimum required subset and the dependency edges live in one place, so the
+/// UI never re-implements policy validation.
+/// </summary>
+public sealed class ModeRuntimePolicyDefinitionDto
+{
+    [JsonPropertyName("kind")]
+    public string Kind { get; init; } = string.Empty;
+
+    [JsonPropertyName("version")]
+    public int Version { get; init; }
+
+    [JsonPropertyName("required_core_capability")]
+    public string RequiredCoreCapability { get; init; } = string.Empty;
+
+    [JsonPropertyName("features")]
+    public IReadOnlyList<string> Features { get; init; } = [];
+
+    [JsonPropertyName("required_features")]
+    public IReadOnlyList<string> RequiredFeatures { get; init; } = [];
+
+    [JsonPropertyName("dependencies")]
+    public IReadOnlyList<ModePolicyFeatureDependencyDto> Dependencies { get; init; } = [];
+
+    [JsonPropertyName("default_settings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? DefaultSettings { get; init; }
+}
+
+public sealed class ModePolicyFeatureDependencyDto
+{
+    [JsonPropertyName("feature")]
+    public string Feature { get; init; } = string.Empty;
+
+    [JsonPropertyName("requires")]
+    public string Requires { get; init; } = string.Empty;
 }
 
 public sealed class CorrectionTraceDto
@@ -278,6 +323,10 @@ public sealed class CorrectionFeedbackRequestDto
 
     [JsonPropertyName("client_request_id")]
     public string? ClientRequestId { get; init; }
+
+    [JsonPropertyName("interface_locale")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? InterfaceLocale { get; init; }
 }
 
 public sealed class CorrectionAnswerRequestDto

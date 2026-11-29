@@ -20,7 +20,7 @@ namespace TinadecCore.Runtime;
 public sealed record OpenStorageScopeRequest(string ProjectPath, string? Name = null, string? Backend = null,
     string? StorageRoot = null, string? PostgresConnectionReference = null,
     IReadOnlyList<WorkspaceSourceRoot>? Roots = null, string? PrimaryRootId = null,
-    string Icon = "folder", string Color = "default");
+    string Icon = "folder", string Color = "default", IReadOnlyList<WorkspaceFileGrant>? Files = null);
 
 public interface IStorageScopeRegistry
 {
@@ -68,6 +68,12 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
     private Task? _disposeTask;
     public StorageScopeDescriptor User { get; }
 
+    /// <summary>
+    /// How many project scopes may mount at once. Mounts of distinct scopes share no state here
+    /// (each owns its Lazy, files and database), so callers that open every scope run them side by side.
+    /// </summary>
+    public const int MountParallelism = 4;
+
     public StorageScopeRegistry(IServiceProvider host, IConfiguration configuration, Action<IServiceCollection> registerHttp)
     {
         _host = host; _configuration = configuration; _registerHttp = registerHttp;
@@ -89,10 +95,16 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
         var projectRoot = StorageScopePaths.NormalizeProjectRoot(request.ProjectPath);
         var requestedWorkspace = WorkspaceDefinitionFile.Validate(new WorkspaceDefinition(
             request.Name ?? Path.GetFileName(projectRoot), request.Roots ?? [new("primary", projectRoot)],
-            request.PrimaryRootId ?? "primary", request.Icon, request.Color));
+            request.PrimaryRootId ?? "primary", request.Icon, request.Color)
+        {
+            Files = request.Files ?? []
+        });
         foreach (var root in requestedWorkspace.Roots)
             if (List().Any(scope => IsWithinStorage(scope.Root, root.Path)))
                 throw new ArgumentException("A source folder cannot be inside product storage: " + root.Path);
+        foreach (var file in requestedWorkspace.Files)
+            if (List().Any(scope => IsWithinStorage(scope.Root, file.Path)))
+                throw new ArgumentException("An exact file cannot be inside product storage: " + file.Path);
         if (request.StorageRoot is not null) ValidateDistinctStorageRoot(request.StorageRoot, null);
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         StorageScopeDescriptor scope;
@@ -112,9 +124,11 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                 if (request.Roots is not null)
                 {
                     var saved = WorkspaceDefinitionFile.Read(scope, existing.Name);
-                    RequireSameRoots(saved, requestedWorkspace);
-                    _registrations[scope.StorageId] = existing with { Roots = saved.Roots, PrimaryRootId = saved.PrimaryRootId,
-                        HistoricalRoots = MergeHistory(HistoricalRoots(existing), saved.Roots) };
+                    RequireSameWorkspace(saved, requestedWorkspace);
+                    _registrations[scope.StorageId] = existing with { Roots = saved.Roots, Files = saved.Files,
+                        PrimaryRootId = saved.PrimaryRootId,
+                        HistoricalRoots = MergeHistory(HistoricalRoots(existing), saved.Roots),
+                        HistoricalFiles = MergeFileHistory(HistoricalFiles(existing), saved.Files) };
                     await SaveRegistrationsAsync(ct).ConfigureAwait(false);
                 }
             }
@@ -129,9 +143,11 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                     await CloseAsync(moved.Scope.StorageId, ct).ConfigureAwait(false);
                     scope = manifest! with { StorageId = moved.Scope.StorageId };
                     var definition = WorkspaceDefinitionFile.Read(scope, moved.Name);
-                    RequireSelectedRoots(definition, requestedWorkspace, request.Roots is not null, projectRoot);
-                    _registrations[scope.StorageId] = moved with { Scope = scope, Roots = definition.Roots, PrimaryRootId = definition.PrimaryRootId,
-                        HistoricalRoots = MergeHistory(HistoricalRoots(moved), definition.Roots) };
+                    RequireSelectedWorkspace(definition, requestedWorkspace, request.Roots is not null, projectRoot);
+                    _registrations[scope.StorageId] = moved with { Scope = scope, Roots = definition.Roots, Files = definition.Files,
+                        PrimaryRootId = definition.PrimaryRootId,
+                        HistoricalRoots = MergeHistory(HistoricalRoots(moved), definition.Roots),
+                        HistoricalFiles = MergeFileHistory(HistoricalFiles(moved), definition.Files) };
                 }
                 else
                 {
@@ -141,11 +157,11 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                         request.Backend, request.StorageRoot, request.PostgresConnectionReference, ct,
                         workspace: requestedWorkspace).ConfigureAwait(false);
                     var definition = WorkspaceDefinitionFile.Read(scope, requestedWorkspace.Name);
-                    RequireSelectedRoots(definition, requestedWorkspace, request.Roots is not null, projectRoot);
+                    RequireSelectedWorkspace(definition, requestedWorkspace, request.Roots is not null, projectRoot);
                     // A workspace initialized here runs on the user's models; a project that arrives with
                     // its own .tinadec configuration keeps it until switched in the model center.
                     _registrations[scope.StorageId] = new(scope, _identity.PrincipalId, false, definition.Name,
-                        definition.Roots, definition.PrimaryRootId, FollowUserModels: manifest is null);
+                        definition.Roots, definition.Files, definition.PrimaryRootId, FollowUserModels: manifest is null);
                 }
                 await SaveRegistrationsAsync(ct).ConfigureAwait(false);
             }
@@ -426,7 +442,22 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
         var services = new ServiceCollection();
         services.AddSingleton<IConfiguration>(configuration);
         services.AddLogging();
-        services.AddSingleton<ILoggerFactory>(_ => LoggerFactory.Create(builder => builder.AddProvider(new ScopeDiagnosticLoggerProvider(scope))));
+        services.AddSingleton<ILoggerFactory>(_ => LoggerFactory.Create(builder =>
+        {
+            builder.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+            builder.AddFilter("Microsoft.EntityFrameworkCore", LogLevel.Warning);
+            foreach (var pair in _configuration.GetSection("Logging:LogLevel").GetChildren())
+            {
+                if (Enum.TryParse<LogLevel>(pair.Value, ignoreCase: true, out var level))
+                {
+                    if (string.Equals(pair.Key, "Default", StringComparison.OrdinalIgnoreCase))
+                        builder.SetMinimumLevel(level);
+                    else
+                        builder.AddFilter(pair.Key, level);
+                }
+            }
+            builder.AddProvider(new ScopeDiagnosticLoggerProvider(scope));
+        }));
         if (_host.GetService<IHostEnvironment>() is { } environment) services.AddSingleton(environment);
         if (_host.GetService<IHostApplicationLifetime>() is { } lifetime) services.AddSingleton(lifetime);
         services.AddSingleton<IScopeStorageLocations>(scope);
@@ -440,6 +471,8 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
         // Agent packs are installed once in the user scope. Project runtimes keep
         // project sessions/runs but resolve pack modes from this host-owned source.
         services.Replace(ServiceDescriptor.Singleton(_host.GetRequiredService<GlobalAgentConfiguration>()));
+        if (_host.GetService<IUiPreferencesService>() is { } uiPreferences)
+            services.Replace(ServiceDescriptor.Singleton(uiPreferences));
         var policy = new HostProjectWritePolicy(registration.AllowStorageWrite);
         services.Replace(ServiceDescriptor.Singleton<IProjectStorageWritePolicy>(policy));
         services.Replace(ServiceDescriptor.Singleton<ISecretStore>(_host.GetRequiredService<ISecretStore>()));
@@ -451,7 +484,11 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
             services.AddSingleton<ISessionScopeTransferService>(transfers);
         if (registration.FollowUserModels) services.AddSingleton<IConfigurationDocumentRedirects>(new FollowUserModelsRedirect(User));
         services.AddTinadecConfigurationFiles();
+#if DEBUG
         var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+#else
+        var provider = services.BuildServiceProvider();
+#endif
         var runtime = new Runtime(scope, provider, policy);
         try
         {
@@ -528,11 +565,15 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                 StorageScopeInitializer.Value(item, "postgres_connection_reference")?.ToString());
             var roots = StorageScopeInitializer.Value(item, "authorized_roots") is TomlTableArray rows
                 ? rows.Select(row => new WorkspaceSourceRoot(row["id"].ToString()!, Path.GetFullPath(row["path"].ToString()!))).ToArray() : null;
+            var files = StorageScopeInitializer.Value(item, "authorized_files") is TomlTableArray fileRows
+                ? fileRows.Select(row => new WorkspaceFileGrant(row["id"].ToString()!, Path.GetFullPath(row["path"].ToString()!))).ToArray() : null;
             _registrations[id] = new(scope, Guid.Parse(item["owner_principal_id"].ToString()!),
                 Convert.ToBoolean(StorageScopeInitializer.Value(item, "allow_storage_write") ?? false), item["name"].ToString()!,
-                roots, StorageScopeInitializer.Value(item, "primary_root_id")?.ToString(),
+                roots, files, StorageScopeInitializer.Value(item, "primary_root_id")?.ToString(),
                 StorageScopeInitializer.Value(item, "historical_roots") is TomlTableArray historical
                     ? historical.Select(row => new WorkspaceSourceRoot(row["id"].ToString()!, Path.GetFullPath(row["path"].ToString()!))).ToArray() : null,
+                StorageScopeInitializer.Value(item, "historical_files") is TomlTableArray historicalFiles
+                    ? historicalFiles.Select(row => new WorkspaceFileGrant(row["id"].ToString()!, Path.GetFullPath(row["path"].ToString()!))).ToArray() : null,
                 Convert.ToBoolean(StorageScopeInitializer.Value(item, "follow_user_models") ?? false));
         }
     }
@@ -559,9 +600,18 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                 foreach (var root in roots) grants.Add(new TomlTable { ["id"] = root.Id, ["path"] = root.Path });
                 entry["authorized_roots"] = grants;
             }
+            if (registration.Files is { } files)
+            {
+                var grants = new TomlTableArray();
+                foreach (var file in files) grants.Add(new TomlTable { ["id"] = file.Id, ["path"] = file.Path });
+                entry["authorized_files"] = grants;
+            }
             var historical = new TomlTableArray();
             foreach (var root in HistoricalRoots(registration)) historical.Add(new TomlTable { ["id"] = root.Id, ["path"] = root.Path });
             entry["historical_roots"] = historical;
+            var historicalFiles = new TomlTableArray();
+            foreach (var file in HistoricalFiles(registration)) historicalFiles.Add(new TomlTable { ["id"] = file.Id, ["path"] = file.Path });
+            entry["historical_files"] = historicalFiles;
             entries.Add(entry);
         }
         return AtomicWriteAsync(_registryFile, TomlSerializer.Serialize(new TomlTable { ["schema_version"] = 1, ["projects"] = entries }), ct);
@@ -610,8 +660,7 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
                 var vectors = Path.Combine(runtime.Scope.Data, "vectors");
                 foreach (var file in StorageMaintenanceService.OwnedFiles(runtime.Scope.Root, vectors, CancellationToken.None).Where(file => file.Extension == ".db"))
                 {
-                    using var vector = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = file.FullName }.ToString());
-                    Microsoft.Data.Sqlite.SqliteConnection.ClearPool(vector);
+                    SqliteConnectionPragmaInterceptor.ClearPoolForPath(file.FullName);
                 }
             }
         }
@@ -639,7 +688,9 @@ public sealed partial class StorageScopeRegistry : IStorageScopeRegistry, IWorks
     }
 
     private sealed record Registration(StorageScopeDescriptor Scope, Guid OwnerPrincipalId, bool AllowStorageWrite, string Name,
-        IReadOnlyList<WorkspaceSourceRoot>? Roots = null, string? PrimaryRootId = null, IReadOnlyList<WorkspaceSourceRoot>? HistoricalRoots = null,
+        IReadOnlyList<WorkspaceSourceRoot>? Roots = null, IReadOnlyList<WorkspaceFileGrant>? Files = null,
+        string? PrimaryRootId = null, IReadOnlyList<WorkspaceSourceRoot>? HistoricalRoots = null,
+        IReadOnlyList<WorkspaceFileGrant>? HistoricalFiles = null,
         bool FollowUserModels = false);
 
     /// <summary>The workspace's models.toml is the user scope's file (see <see cref="IConfigurationDocumentRedirects"/>).</summary>

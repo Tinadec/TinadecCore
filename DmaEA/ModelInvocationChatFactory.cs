@@ -210,9 +210,12 @@ internal sealed class ModelInvocationChatFactory : IAgentChatClientFactory
                     var invocationId = await StartAsync(callId, ++attempt, resolution, cancellationToken).ConfigureAwait(false);
                     if (!resolution.IsAvailable)
                     {
+                        // The resolver may know *why* the candidate is out (a whole pool cooling down is a
+                        // different fact from one broken candidate), so carry its category when it has one.
+                        var unavailableCategory = resolution.UnavailableCategory ?? "candidate_unavailable";
                         lastError = new ModelCandidateUnavailableException(resolution.Error ?? "Model candidate is unavailable.");
-                        lastFailure = new ModelInvocationFailure(true, false, "candidate_unavailable", lastError.Message);
-                        await _resolver.CompleteInvocationAsync(invocationId, "failed", errorCategory: "candidate_unavailable",
+                        lastFailure = new ModelInvocationFailure(true, false, unavailableCategory, lastError.Message);
+                        await _resolver.CompleteInvocationAsync(invocationId, "failed", errorCategory: unavailableCategory,
                             safeErrorMessage: lastError.Message, cancellationToken: cancellationToken).ConfigureAwait(false);
                         break;
                     }
@@ -224,7 +227,7 @@ internal sealed class ModelInvocationChatFactory : IAgentChatClientFactory
                             ? await client.GetResponseAsync(materialized, options, cancellationToken).ConfigureAwait(false)
                             : await ModelOutputStream.ReadAsync(client, materialized, options, invocationId, publish, cancellationToken).ConfigureAwait(false);
                         await _resolver.CompleteInvocationAsync(invocationId, "succeeded",
-                            Maf18RuntimeAdapter.NormalizeUsage(response.Usage), cancellationToken: cancellationToken).ConfigureAwait(false);
+                            HarnessRuntimeAdapter.NormalizeUsage(response.Usage), cancellationToken: cancellationToken).ConfigureAwait(false);
                         return response;
                     }
                     catch (Exception ex)
@@ -275,9 +278,12 @@ internal sealed class ModelInvocationChatFactory : IAgentChatClientFactory
                     var invocationId = await StartAsync(callId, ++attempt, resolution, cancellationToken).ConfigureAwait(false);
                     if (!resolution.IsAvailable)
                     {
+                        // The resolver may know *why* the candidate is out (a whole pool cooling down is a
+                        // different fact from one broken candidate), so carry its category when it has one.
+                        var unavailableCategory = resolution.UnavailableCategory ?? "candidate_unavailable";
                         lastError = new ModelCandidateUnavailableException(resolution.Error ?? "Model candidate is unavailable.");
-                        lastFailure = new ModelInvocationFailure(true, false, "candidate_unavailable", lastError.Message);
-                        await _resolver.CompleteInvocationAsync(invocationId, "failed", errorCategory: "candidate_unavailable",
+                        lastFailure = new ModelInvocationFailure(true, false, unavailableCategory, lastError.Message);
+                        await _resolver.CompleteInvocationAsync(invocationId, "failed", errorCategory: unavailableCategory,
                             safeErrorMessage: lastError.Message, cancellationToken: cancellationToken).ConfigureAwait(false);
                         break;
                     }
@@ -290,8 +296,8 @@ internal sealed class ModelInvocationChatFactory : IAgentChatClientFactory
                             updates.Add(update);
                         var usage = updates
                             .SelectMany(update => update.Contents.OfType<UsageContent>())
-                            .Select(content => Maf18RuntimeAdapter.NormalizeUsage(content.Details))
-                            .Aggregate<ModelUsage?, ModelUsage?>(null, Maf18RuntimeAdapter.AddUsage);
+                            .Select(content => HarnessRuntimeAdapter.NormalizeUsage(content.Details))
+                            .Aggregate<ModelUsage?, ModelUsage?>(null, HarnessRuntimeAdapter.AddUsage);
                         await _resolver.CompleteInvocationAsync(invocationId, "succeeded", usage, cancellationToken: cancellationToken).ConfigureAwait(false);
                         completed = updates;
                         break;

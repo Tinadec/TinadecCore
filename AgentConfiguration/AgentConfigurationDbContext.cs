@@ -61,6 +61,7 @@ public sealed class AgentConfigurationDbContext : ConfigurationProjectionDbConte
             entity.Property(x => x.Description).HasMaxLength(2048);
             entity.Property(x => x.SourceKind).HasMaxLength(32).IsRequired();
             entity.Property(x => x.SourceKey).HasMaxLength(512).IsRequired();
+            entity.Property(x => x.ProvenanceJson).HasMaxLength(4096);
             entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Revision).IsConcurrencyToken();
             // single draft per workspace logical agent
@@ -76,7 +77,12 @@ public sealed class AgentConfigurationDbContext : ConfigurationProjectionDbConte
             entity.HasKey(x => x.Id);
             entity.Property(x => x.Layer).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Role).HasMaxLength(128).IsRequired();
-            entity.Property(x => x.SnapshotJson).HasMaxLength(16384).IsRequired();
+            // The snapshot carries the frozen tool surface as well as the prompt, and that
+            // surface keeps growing (the workbench tools are the latest addition). The stored
+            // columns are `text` in both provider migrations, so 16 KiB was an annotation,
+            // not a schema fact; the projection validator enforces it as a hard cap, which
+            // made a legitimate tool grant look like a corrupt document.
+            entity.Property(x => x.SnapshotJson).HasMaxLength(32768).IsRequired();
             entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasIndex(x => new { x.AgentDefinitionId, x.Version }).IsUnique();
@@ -104,6 +110,11 @@ public sealed class AgentConfigurationDbContext : ConfigurationProjectionDbConte
             entity.Property(x => x.DisplayName).HasMaxLength(256).IsRequired();
             entity.Property(x => x.Description).HasMaxLength(4096);
             entity.Property(x => x.RuntimePolicyJson).HasMaxLength(4096);
+            entity.Property(x => x.OrchestrationTier).HasMaxLength(32);
+            entity.Property(x => x.DefaultOptionsJson).HasMaxLength(1024);
+            entity.Property(x => x.Instructions).HasMaxLength(4000);
+            // Bindings (team member envelopes, tool switches) for both authored and pack modes.
+            entity.Property(x => x.BindingsJson).HasMaxLength(16384);
             entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Revision).IsConcurrencyToken();
             entity.HasIndex(x => new { x.TenantId, x.WorkspaceId, x.Slug }).IsUnique().HasFilter("status = 'draft'");
@@ -133,6 +144,7 @@ public sealed class AgentConfigurationDbContext : ConfigurationProjectionDbConte
             entity.Property(x => x.Label).HasMaxLength(256);
             entity.Property(x => x.PositionJson).HasMaxLength(4096);
             entity.Property(x => x.ConfigJson).HasMaxLength(8192);
+            entity.Property(x => x.RelationshipJson).HasMaxLength(GraphValidation.MaxRelationshipBytes);
             entity.Property(x => x.ModelStrategyOverrideJson).HasMaxLength(4096);
             entity.Property(x => x.Status).HasMaxLength(32).IsRequired();
             entity.Property(x => x.Revision).IsConcurrencyToken();
@@ -397,8 +409,12 @@ public sealed class AgentDefinitionRecord
     public string? ToolScopeJson { get; set; }
     public string? SystemPrompt { get; set; }
     public string? Description { get; set; }
+    // json: { "<locale>": { display_name, description, system_prompt } }
+    public string? I18nJson { get; set; }
     public string SourceKind { get; set; } = "custom";
     public string SourceKey { get; set; } = string.Empty;
+    // json: { session_id?, run_id?, created_by_agent_slug?, rationale?, created_at? }
+    public string? ProvenanceJson { get; set; }
     public bool Managed { get; set; }
     public bool Enabled { get; set; } = true;
     public string Status { get; set; } = "draft";
@@ -460,7 +476,27 @@ public sealed class AgentModeRecord
     public string Slug { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string? Description { get; set; }
+    // json: { "<locale>": { display_name, description } }
+    public string? I18nJson { get; set; }
     public string? RuntimePolicyJson { get; set; }
+    /// <summary>
+    /// Optional explicit orchestration tier override (<c>solo_dispatch | free_form | self_dispatch | deterministic</c>).
+    /// Null means derive from graph topology and conversation tools at freeze time.
+    /// </summary>
+    public string? OrchestrationTier { get; set; }
+    /// <summary>
+    /// Optional preset run switches (<c>plan_first</c>, <c>spec_enabled</c>, <c>multi_agent</c>,
+    /// <c>bulletin_board</c>, <c>worktree</c>) applied by default when this mode is selected.
+    /// </summary>
+    public string? DefaultOptionsJson { get; set; }
+    /// <summary>
+    /// Team-level collaboration instructions. Frozen into the mode version snapshot
+    /// at publish time and injected into the conversation identity's system prompt.
+    /// Null for modes that predate the field and for packs that do not declare one.
+    /// </summary>
+    public string? Instructions { get; set; }
+    // json array: [{ node_key?, agent_ref, duty_description_ref?, tool_switches?, envelope?, includes_core_reserved? }]
+    public string? BindingsJson { get; set; }
     public string Status { get; set; } = "draft";
     public long Revision { get; set; }
     public int Version { get; set; }
@@ -499,8 +535,12 @@ public sealed class ModeNodeRecord
     public Guid AgentDefinitionId { get; set; }
     public string Layer { get; set; } = string.Empty;
     public string? Label { get; set; }
+    // json: { "<locale>": { label } }
+    public string? I18nJson { get; set; }
     public string? PositionJson { get; set; }
     public string? ConfigJson { get; set; }
+    // json: { duty?, inputs_outputs?, allowed_dispatch_targets?, success_criteria?, agent_types?, subscriptions? }
+    public string? RelationshipJson { get; set; }
     public string? ModelStrategyOverrideJson { get; set; }
     public string Status { get; set; } = "draft";
     public long Revision { get; set; }
@@ -548,6 +588,8 @@ public sealed class PromptPipelineRecord
     public string Slug { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string? Description { get; set; }
+    // json: { "<locale>": { display_name, description, templates } }
+    public string? I18nJson { get; set; }
     // json graph (nodes+edges)
     public string GraphJson { get; set; } = string.Empty;
     public string Status { get; set; } = "draft";
@@ -568,6 +610,8 @@ public sealed class PromptVersionRecord
     public Guid PromptPipelineId { get; set; }
     public int Version { get; set; }
     public string GraphJson { get; set; } = string.Empty;
+    // json: { "<locale>": { templates } }
+    public string? I18nJson { get; set; }
     public string? ContentHash { get; set; }
     public long ContentLength { get; set; }
     public string Status { get; set; } = "published";

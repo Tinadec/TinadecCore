@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using TinadecCore.Abstractions;
 using TinadecCore.Abstractions.Ports;
@@ -63,6 +64,17 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
 
     /// <summary>The session's evidence archive behind <c>recall_evidence</c>. Optional like the graph.</summary>
     private readonly IEvidenceArchive? _evidence;
+    /// <summary>The session's exploration graph behind <c>exploration_*</c>. Optional: a trimmed host simply does not offer them.</summary>
+    private readonly IExplorationGraph? _exploration;
+    /// <summary>The run's shared plan behind <c>plan_ledger_*</c>. Optional like the graph.</summary>
+    private readonly IPlanLedger? _planLedger;
+    /// <summary>Cross-worker trace search behind <c>trace_search</c> (B4). Optional like the graph.</summary>
+    private readonly IRunTraceSearch? _runTraceSearch;
+    /// <summary>One run's dossier behind <c>run_dossier</c> (B9). Optional like the trace reader.</summary>
+    private readonly IRunDossier? _runDossier;
+    private readonly IToolSkillResourceService? _skillResources;
+    /// <summary>The workbench-configuration gateway behind <c>tinadec_*</c>. Optional: a trimmed host offers no such tools.</summary>
+    private readonly ITinadecConfigToolGateway? _tinadecConfig;
     /// <summary>The environment steward's registry behind <c>environment_*</c>. Optional like the archive.</summary>
     private readonly IEnvironmentRegistry? _environments;
     /// <summary>Standing approvals a person gave (todo E7): command prefixes honored at prepare, shell's per-session delegation opt-in re-checked at the gates.</summary>
@@ -71,6 +83,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
     private readonly ISessionOrganization? _organization;
     private readonly IToolConfigurationResolver? _toolSettings;
     private readonly IScopeStorageLocations? _storageLocations;
+    private readonly ILifecycleHookService? _lifecycleHooks;
+    private readonly WorkspaceDiagnosticsCollector _diagnostics;
+    private readonly IContextMemoryService? _contextMemory;
 
     public ToolDispatcher(
         IToolProvider provider,
@@ -94,7 +109,16 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         IApprovalRules? approvalRules = null,
         ISessionOrganization? organization = null,
         IToolConfigurationResolver? toolSettings = null,
-        IScopeStorageLocations? storageLocations = null)
+        IScopeStorageLocations? storageLocations = null,
+        IExplorationGraph? exploration = null,
+        IPlanLedger? planLedger = null,
+        IRunTraceSearch? runTraceSearch = null,
+        IRunDossier? runDossier = null,
+        IToolSkillResourceService? skillResources = null,
+        ITinadecConfigToolGateway? tinadecConfig = null,
+        ILifecycleHookService? lifecycleHooks = null,
+        WorkspaceDiagnosticsCollector? diagnostics = null,
+        IContextMemoryService? contextMemory = null)
     {
         _provider = provider;
         _scopeResolver = scopeResolver;
@@ -118,6 +142,15 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         _organization = organization;
         _toolSettings = toolSettings;
         _storageLocations = storageLocations;
+        _exploration = exploration;
+        _planLedger = planLedger;
+        _runTraceSearch = runTraceSearch;
+        _runDossier = runDossier;
+        _skillResources = skillResources;
+        _tinadecConfig = tinadecConfig;
+        _lifecycleHooks = lifecycleHooks;
+        _diagnostics = diagnostics ?? WorkspaceDiagnosticsCollector.Default;
+        _contextMemory = contextMemory;
     }
 
     public Task<ToolDispatchResultDto> ExecuteAsync(ToolDispatchRequestDto request, CancellationToken cancellationToken = default) =>
@@ -137,7 +170,15 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             if (descriptor.Entry is null) return Blocked(descriptor.Error!);
             if (scope.SpaceOptions is { MultiAgent: false } && CoreVirtualToolPolicy.IsTaskDispatch(request.ToolId))
                 return Blocked("Executor dispatch is disabled for this frozen spatial run.");
-            if (scope.SpaceOptions is { Worktree: false } && request.ToolId is "git_worktree_create" or "git_worktree_remove")
+            var isCoreTaskWorktreeProvisioning = string.Equals(request.ToolId, "git_worktree_create", StringComparison.OrdinalIgnoreCase)
+                && (request.ToolCallKey?.StartsWith("core-task-worktree", StringComparison.Ordinal) == true
+                    || request.ToolCallKey?.Contains(":call:core-task-worktree", StringComparison.Ordinal) == true
+                    || (request.Params is { ValueKind: JsonValueKind.Object } reqParams
+                        && reqParams.TryGetProperty("task_scoped", out var reqTaskScoped)
+                        && reqTaskScoped.ValueKind == JsonValueKind.True));
+            if (scope.SpaceOptions is { Worktree: false }
+                && !isCoreTaskWorktreeProvisioning
+                && request.ToolId is "git_worktree_create" or "git_worktree_remove")
                 return Blocked("Independent worktree isolation is disabled for this frozen spatial run.");
             if (CoreVirtualToolPolicy.IsSpecPropose(request.ToolId) && scope.SpaceOptions is not { SpecEnabled: true })
                 return Blocked("Specification review was not enabled for this run.");
@@ -146,6 +187,30 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
 
             var parametersJson = request.Params is { } parameters ? parameters.GetRawText() : "{}";
             if (!IsObjectOrNull(parametersJson)) return Blocked("Tool parameters must be a JSON object or null.");
+
+            if (_lifecycleHooks is not null)
+            {
+                var preHook = await _lifecycleHooks.EvaluatePreToolUseAsync(new LifecycleHookToolContext(
+                    scope.ExecutionRoot,
+                    descriptor.Entry.Id,
+                    0,
+                    scope.SessionId,
+                    scope.RunId,
+                    scope.TaskId,
+                    AgentSlug: null,
+                    TargetPath: WorkspaceDiagnosticsCollector.ResolveEditedFilePath(
+                        scope.ExecutionRoot,
+                        request.Params ?? default,
+                        null),
+                    ParametersJson: parametersJson), cancellationToken).ConfigureAwait(false);
+                if (!preHook.Allowed)
+                {
+                    var hookReason = string.IsNullOrWhiteSpace(preHook.Reason)
+                        ? $"Blocked by PreToolUse lifecycle hook{(string.IsNullOrWhiteSpace(preHook.HookId) ? string.Empty : $" '{preHook.HookId}'") }."
+                        : preHook.Reason!;
+                    return Blocked(hookReason, errorCategory: "lifecycle_hook_blocked");
+                }
+            }
 
             // Claim the resource before anything else this call does. A refusal here is correctable —
             // the model can wait or work elsewhere — so it goes back to the worker as a tool result
@@ -245,14 +310,18 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 {
                     var snapshot = await _snapshots.CreateAsync(new WorkspaceSnapshotCreateRequest(
                         scope.ProjectId, $"execution:{execution.Id:N}:prewrite", SourceRoots: scope.ToolExecutionContext?.WorkspaceRoots is { Count: > 0 } roots
-                            ? roots.Select(root => new WorkspaceSourceRoot(root.Id, root.Path)).ToArray() : null), cancellationToken).ConfigureAwait(false);
+                            ? roots.Select(root => new WorkspaceSourceRoot(root.Id, root.Path)).ToArray() : null,
+                        SourceFiles: scope.ToolExecutionContext?.WorkspaceFiles is { Count: > 0 } files
+                            ? files.Select(file => new WorkspaceFileGrant(file.Id, file.Path)).ToArray() : null), cancellationToken).ConfigureAwait(false);
                     execution = await _executions.BindWorkspaceSnapshotAsync(
                         execution.Id, snapshot.Id, snapshot.WorkspaceHash, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or DirectoryNotFoundException)
                 {
                     var blocked = await _executions.FailAsync(execution.Id, "failed", RunErrorTaxonomy.SnapshotFailed,
-                        SafeMessage(ex.Message), cancellationToken).ConfigureAwait(false);
+                        SafeMessage(ex.Message), cancellationToken,
+                        new ToolOutcomeAttribution(ToolOutcomes.Error, Retryable: true,
+                            AgentGuidance: "The call was stopped before it reached the tool because the pre-write snapshot failed; it can be retried once the workspace is readable.")).ConfigureAwait(false);
                     return ResultForFailure(blocked, ToolDispatchStatus.Blocked);
                 }
             }
@@ -304,8 +373,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                         authorization.CapabilityLeaseId,
                         "blocked",
                         cancellationToken).ConfigureAwait(false);
-                    await _executions.FailAsync(execution.Id, "failed", authorization.ErrorCategory ?? RunErrorTaxonomy.NotAuthorized, authorization.Message ?? "Tool authorization was denied.", cancellationToken).ConfigureAwait(false);
-                    return DispatchBlocked(execution, authorization);
+                    var denied = await _executions.FailAsync(execution.Id, "failed", authorization.ErrorCategory ?? RunErrorTaxonomy.NotAuthorized, authorization.Message ?? "Tool authorization was denied.", cancellationToken, BlockedAttribution(authorization)).ConfigureAwait(false);
+                    return DispatchBlocked(denied, authorization);
                 }
                 execution = await _executions.BindAuthorizationAsync(execution.Id,
                     authorization.PermissionRequestId,
@@ -424,21 +493,27 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             if (!MatchesStorageScope(scope))
             {
                 const string scopeFailureMessage = "The frozen run belongs to a different storage scope. Its previous approval cannot be resumed here.";
-                await _executions.FailAsync(execution.Id, "failed", "frozen_storage_scope_mismatch", scopeFailureMessage, cancellationToken).ConfigureAwait(false);
+                await _executions.FailAsync(execution.Id, "failed", "frozen_storage_scope_mismatch", scopeFailureMessage, cancellationToken,
+                    new ToolOutcomeAttribution(ToolOutcomes.Blocked, Retryable: false, "frozen_storage_scope",
+                        "This execution belongs to another storage scope and cannot be resumed here; do not retry it in this run.")).ConfigureAwait(false);
                 return Blocked(scopeFailureMessage, execution, "frozen_storage_scope_mismatch");
             }
             var found = await FindV2ToolAsync(scope, execution.ToolId, cancellationToken).ConfigureAwait(false);
             if (found.Entry is null)
             {
-                await _executions.FailAsync(execution.Id, "failed", "manifest_changed", found.Error!, cancellationToken).ConfigureAwait(false);
-                return new ToolDispatchResultDto { Status = ToolDispatchStatus.Failed, ExecutionId = execution.Id.ToString(), ApprovalId = execution.ApprovalId?.ToString(), ErrorCategory = "manifest_changed", Message = found.Error };
+                await _executions.FailAsync(execution.Id, "failed", "manifest_changed", found.Error!, cancellationToken,
+                    new ToolOutcomeAttribution(ToolOutcomes.Blocked, Retryable: false, "frozen_manifest",
+                        "The frozen tool manifest no longer matches this call; do not retry it in this run.")).ConfigureAwait(false);
+                return new ToolDispatchResultDto { Status = ToolDispatchStatus.Failed, ExecutionId = execution.Id.ToString(), ApprovalId = execution.ApprovalId?.ToString(), ErrorCategory = "manifest_changed", Message = found.Error, Outcome = ToolOutcomes.Blocked, Retryable = false, PolicyRef = "frozen_manifest", AgentGuidance = "The frozen tool manifest no longer matches this call; do not retry it in this run." };
             }
             descriptor = found.Entry;
             if (descriptor.MutatesWorkspace != execution.MutatesWorkspace || (descriptor.RequiresApproval || descriptor.MutatesWorkspace) != execution.RequiresApproval)
             {
                 const string manifestPolicyMessage = "The current manifest no longer matches the persisted tool execution policy.";
-                await _executions.FailAsync(execution.Id, "failed", "manifest_changed", manifestPolicyMessage, cancellationToken).ConfigureAwait(false);
-                return new ToolDispatchResultDto { Status = ToolDispatchStatus.Failed, ExecutionId = execution.Id.ToString(), ApprovalId = execution.ApprovalId?.ToString(), ErrorCategory = "manifest_changed", Message = manifestPolicyMessage };
+                await _executions.FailAsync(execution.Id, "failed", "manifest_changed", manifestPolicyMessage, cancellationToken,
+                    new ToolOutcomeAttribution(ToolOutcomes.Blocked, Retryable: false, "frozen_manifest",
+                        "The frozen tool policy no longer matches this call; do not retry it in this run.")).ConfigureAwait(false);
+                return new ToolDispatchResultDto { Status = ToolDispatchStatus.Failed, ExecutionId = execution.Id.ToString(), ApprovalId = execution.ApprovalId?.ToString(), ErrorCategory = "manifest_changed", Message = manifestPolicyMessage, Outcome = ToolOutcomes.Blocked, Retryable = false, PolicyRef = "frozen_manifest", AgentGuidance = "The frozen tool policy no longer matches this call; do not retry it in this run." };
             }
 
             var authorization = await AuthorizeAsync(scope, descriptor, execution, cancellationToken).ConfigureAwait(false);
@@ -461,7 +536,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     authorization.CapabilityLeaseId,
                     "blocked",
                     cancellationToken).ConfigureAwait(false);
-                var denied = await _executions.FailAsync(execution.Id, "failed", authorization.ErrorCategory ?? RunErrorTaxonomy.NotAuthorized, authorization.Message ?? "Tool authorization was denied.", cancellationToken).ConfigureAwait(false);
+                var denied = await _executions.FailAsync(execution.Id, "failed", authorization.ErrorCategory ?? RunErrorTaxonomy.NotAuthorized, authorization.Message ?? "Tool authorization was denied.", cancellationToken, BlockedAttribution(authorization)).ConfigureAwait(false);
                 return DispatchBlocked(denied, authorization);
             }
             execution = await _executions.BindAuthorizationAsync(execution.Id,
@@ -483,7 +558,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 $"tool-lease:{execution.Id:N}"), cancellationToken).ConfigureAwait(false);
             if (consumedLease.Status != "allowed")
             {
-                var failedLease = await _executions.FailAsync(execution.Id, "failed", consumedLease.Decision.ReasonCode, consumedLease.Decision.Reason, cancellationToken).ConfigureAwait(false);
+                var failedLease = await _executions.FailAsync(execution.Id, "failed", consumedLease.Decision.ReasonCode, consumedLease.Decision.Reason, cancellationToken,
+                    new ToolOutcomeAttribution(ToolOutcomes.Blocked, Retryable: false, $"capability_lease:{leaseId:N}",
+                        "The capability lease for this call was refused; do not retry it with the same arguments.")).ConfigureAwait(false);
                 return DispatchBlocked(failedLease, new DispatchAuthorization(ToolDispatchStatus.Blocked, consumedLease.Decision.PermissionRequestId, consumedLease.Decision.Id, leaseId, consumedLease.Decision.ReasonCode, consumedLease.Decision.Reason));
             }
             if (execution.RequiresApproval && execution.ApprovalId is null)
@@ -565,7 +642,19 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     }, cancellationToken, execution.TaskId, execution.ToolId, "warning").ConfigureAwait(false);
                 return new ToolDispatchResultDto { Status = ToolDispatchStatus.OutcomeUnknown, ExecutionId = executionId, ApprovalId = execution.ApprovalId?.ToString(), Attempt = execution.Attempt, ErrorCategory = RunErrorTaxonomy.OutcomeUnknown, Message = start.Message };
             case "not_approved":
-                return new ToolDispatchResultDto { Status = ToolDispatchStatus.NotApproved, ExecutionId = executionId, ApprovalId = execution.ApprovalId?.ToString(), Attempt = execution.Attempt, ErrorCategory = "not_approved", Message = start.Message };
+                return new ToolDispatchResultDto
+                {
+                    Status = ToolDispatchStatus.NotApproved,
+                    ExecutionId = executionId,
+                    ApprovalId = execution.ApprovalId?.ToString(),
+                    Attempt = execution.Attempt,
+                    ErrorCategory = "not_approved",
+                    Message = start.Message,
+                    Outcome = start.Execution?.Outcome ?? ToolOutcomes.Blocked,
+                    Retryable = start.Execution?.Retryable ?? false,
+                    PolicyRef = start.Execution?.PolicyRef,
+                    AgentGuidance = start.Execution?.AgentGuidance
+                };
             case "cancelled":
                 return new ToolDispatchResultDto { Status = ToolDispatchStatus.Blocked, ExecutionId = executionId, ApprovalId = execution.ApprovalId?.ToString(), Attempt = execution.Attempt, ErrorCategory = RunErrorTaxonomy.Cancelled, Message = start.Message };
             case "completed":
@@ -628,7 +717,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         }
         if (!TryParseParameters(execution.ParametersJson, out var parameters))
         {
-            var failed = await _executions.FailAsync(execution.Id, "failed", "invalid_parameters", "Persisted tool parameters are invalid JSON.", cancellationToken).ConfigureAwait(false);
+            var failed = await _executions.FailAsync(execution.Id, "failed", "invalid_parameters", "Persisted tool parameters are invalid JSON.", cancellationToken,
+                new ToolOutcomeAttribution(ToolOutcomes.Error, Retryable: false,
+                    AgentGuidance: "The stored arguments were not valid JSON; repeating the identical call cannot succeed. Re-issue it with corrected arguments.")).ConfigureAwait(false);
             return ResultForFailure(failed, ToolDispatchStatus.Failed);
         }
 
@@ -640,14 +731,18 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 if (!validation.IsValid)
                 {
                     var failed = await _executions.FailAsync(execution.Id, "failed", "snapshot_changed",
-                        "The pre-write workspace snapshot no longer matches the current workspace.", cancellationToken).ConfigureAwait(false);
+                        "The pre-write workspace snapshot no longer matches the current workspace.", cancellationToken,
+                        new ToolOutcomeAttribution(ToolOutcomes.Blocked, Retryable: false, "workspace_snapshot",
+                            "The workspace changed after the snapshot was taken; re-read it before repeating this write.")).ConfigureAwait(false);
                     return ResultForFailure(failed, ToolDispatchStatus.Blocked);
                 }
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or KeyNotFoundException or DirectoryNotFoundException)
             {
                 var failed = await _executions.FailAsync(execution.Id, "failed", "snapshot_unavailable",
-                    SafeMessage(ex.Message), cancellationToken).ConfigureAwait(false);
+                    SafeMessage(ex.Message), cancellationToken,
+                    new ToolOutcomeAttribution(ToolOutcomes.Error, Retryable: true,
+                        AgentGuidance: "The pre-write snapshot could not be validated; the call did not reach the tool and may be retried once the workspace is readable.")).ConfigureAwait(false);
                 return ResultForFailure(failed, ToolDispatchStatus.Blocked);
             }
         }
@@ -722,16 +817,84 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
 
                 if (response.IsSuccess)
                 {
-                    var resultJson = response.Result is { } result ? result.GetRawText() : "null";
-                    if (streams) RecordTerminalSession(response.Result, execution, scope);
+                    var effectiveResult = response.Result;
+                    var resultJson = effectiveResult is { } result ? result.GetRawText() : "null";
+                    if (streams) RecordTerminalSession(effectiveResult, execution, scope);
                     // TinadecTools responses commonly report business success inside
                     // the result payload. A wire-level success only means the provider
                     // returned a result; { success:false } is still a real tool failure
                     // (write_file validation, shell exit code, etc.). Record that fact
                     // without changing the completed dispatch outcome so the result can
                     // still flow back to the model for correction.
-                    var toolSuccess = ReadEmbeddedToolSuccess(descriptor.Id, response.Result);
-                    var completed = await _executions.CompleteAsync(execution.Id, resultJson, toolSuccess, cancellationToken).ConfigureAwait(false);
+                    var toolSuccess = ReadEmbeddedToolSuccess(descriptor.Id, effectiveResult);
+
+                    if (toolSuccess != false && execution.MutatesWorkspace)
+                    {
+                        var diagItems = await _diagnostics.CollectAfterEditAsync(
+                            scope.ExecutionRoot,
+                            descriptor.Id,
+                            execution.MutatesWorkspace,
+                            parameters ?? default,
+                            effectiveResult,
+                            callToken).ConfigureAwait(false);
+                        if (diagItems.Count > 0)
+                        {
+                            var formatted = diagItems.Select(d => d.FormatConcise(scope.ExecutionRoot)).ToArray();
+                            effectiveResult = EnrichToolResultObject(
+                                effectiveResult,
+                                obj =>
+                                {
+                                    obj["diagnostics"] = new JsonArray(formatted.Select(line => (JsonNode)JsonValue.Create(line)!).ToArray());
+                                    obj["diagnostics_summary"] = $"Post-edit diagnostics ({formatted.Length} issue(s)):\n" + string.Join("\n", formatted);
+                                });
+                            resultJson = effectiveResult?.GetRawText() ?? resultJson;
+                        }
+                    }
+
+                    if (_lifecycleHooks is not null)
+                    {
+                        try
+                        {
+                            var postHook = await _lifecycleHooks.EvaluatePostToolUseAsync(new LifecycleHookToolContext(
+                                scope.ExecutionRoot,
+                                descriptor.Id,
+                                response.CallId,
+                                execution.SessionId,
+                                execution.RunId,
+                                execution.TaskId,
+                                AgentSlug: null,
+                                TargetPath: WorkspaceDiagnosticsCollector.ResolveEditedFilePath(scope.ExecutionRoot, parameters ?? default, effectiveResult),
+                                ParametersJson: execution.ParametersJson,
+                                IsSuccess: toolSuccess != false,
+                                ResultSummary: resultJson.Length <= 500 ? resultJson : resultJson[..500]), callToken).ConfigureAwait(false);
+                            if (postHook.Feedback.Count > 0 || postHook.Warnings is { Count: > 0 } || postHook.HasBlockingFailure)
+                            {
+                                effectiveResult = EnrichToolResultObject(
+                                    effectiveResult,
+                                    obj =>
+                                    {
+                                        if (postHook.Feedback.Count > 0)
+                                            obj["hook_feedback"] = new JsonArray(postHook.Feedback.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
+                                        if (postHook.Warnings is { Count: > 0 })
+                                            obj["hook_warnings"] = new JsonArray(postHook.Warnings.Select(w => (JsonNode)JsonValue.Create(w)!).ToArray());
+                                        if (postHook.HasBlockingFailure)
+                                            obj["hook_blocked"] = true;
+                                    });
+                                resultJson = effectiveResult?.GetRawText() ?? resultJson;
+                                if (postHook.HasBlockingFailure) toolSuccess = false;
+                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.TryLogWarning(ex, "PostToolUse lifecycle hook evaluation failed for {ToolId}.", descriptor.Id);
+                        }
+                    }
+
+                    var completed = await _executions.CompleteAsync(execution.Id, resultJson, toolSuccess, cancellationToken,
+                        toolSuccess == false
+                            ? new ToolOutcomeAttribution(ToolOutcomes.Error, Retryable: false,
+                                AgentGuidance: "The tool ran and reported failure in its result. Read that result and change the request instead of repeating it unchanged.")
+                            : new ToolOutcomeAttribution(ToolOutcomes.Ok)).ConfigureAwait(false);
                     await AppendEventAsync(execution.RunId, "tool.execution.completed",
                         toolSuccess == false ? $"Tool '{descriptor.Id}' completed with an embedded failure." : $"Tool '{descriptor.Id}' completed.", new
                     {
@@ -744,14 +907,18 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                     if (execution.MutatesWorkspace && execution.WorkspaceSnapshotId is { } observedSnapshot)
                         await ObserveUnclaimedChangesAsync(scope, descriptor.Id, execution, observedSnapshot, cancellationToken).ConfigureAwait(false);
                     if (toolSuccess != false && WorktreeTools.IsMutation(descriptor.Id))
-                        await StewardWorktreeAsync(scope, descriptor.Id, execution, response.Result, cancellationToken).ConfigureAwait(false);
+                        await StewardWorktreeAsync(scope, descriptor.Id, execution, effectiveResult, cancellationToken).ConfigureAwait(false);
                     return new ToolDispatchResultDto
                     {
                         Status = ToolDispatchStatus.Completed,
                         ExecutionId = completed.Id.ToString(),
                         ApprovalId = completed.ApprovalId?.ToString(),
                         Attempt = attempt,
-                        Result = response.Result
+                        Result = effectiveResult,
+                        Outcome = completed.Outcome,
+                        Retryable = completed.Retryable,
+                        PolicyRef = completed.PolicyRef,
+                        AgentGuidance = completed.AgentGuidance
                     };
                 }
 
@@ -791,7 +958,9 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             // legitimately outlives a short default. The pre-write workspace snapshot
             // check and the approval gate are unchanged, so the write still cannot be
             // silently replayed; only the report path changed.
-            var unknown = await _executions.FailAsync(execution.Id, RunErrorTaxonomy.OutcomeUnknown, finalCategory, message, cancellationToken).ConfigureAwait(false);
+            var unknown = await _executions.FailAsync(execution.Id, RunErrorTaxonomy.OutcomeUnknown, finalCategory, message, cancellationToken,
+                new ToolOutcomeAttribution(ToolOutcomes.Error, Retryable: false,
+                    AgentGuidance: "The call may or may not have taken effect. Inspect the workspace before repeating it.")).ConfigureAwait(false);
             await AppendEventAsync(execution.RunId, "tool.execution.outcome_unknown",
                 $"Tool '{descriptor.Id}' finished with an unknown outcome ({finalCategory}); returned to the caller.", new
                 {
@@ -806,7 +975,16 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         }
 
         var failureStatus = finalCategory == RunErrorTaxonomy.ToolTimeout ? "timed_out" : "failed";
-        var failedExecution = await _executions.FailAsync(execution.Id, failureStatus, finalCategory, message, cancellationToken).ConfigureAwait(false);
+        // A read-only transport failure can succeed on a later attempt; a mutating call's
+        // failure is only retryable when Core knows it never reached the tool.
+        var retryable = !execution.MutatesWorkspace
+            && string.Equals(descriptor.RetrySafety, "safe", StringComparison.OrdinalIgnoreCase)
+            && finalCategory is RunErrorTaxonomy.ToolTimeout or RunErrorTaxonomy.ToolProcessExit or RunErrorTaxonomy.ToolRuntimeUnavailable;
+        var failedExecution = await _executions.FailAsync(execution.Id, failureStatus, finalCategory, message, cancellationToken,
+            new ToolOutcomeAttribution(ToolOutcomes.Error, retryable,
+                AgentGuidance: retryable
+                    ? "The call failed before it could produce a result and may be retried."
+                    : "The call failed; repeating it unchanged is not likely to succeed. Change the request or approach.")).ConfigureAwait(false);
         return ResultForFailure(failedExecution, failureStatus == "timed_out" ? ToolDispatchStatus.Timeout : finalCategory == RunErrorTaxonomy.ToolProcessExit ? ToolDispatchStatus.ProcessExit : ToolDispatchStatus.Failed);
     }
 
@@ -847,6 +1025,25 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = $"{wire.ToolId} can only be called from inside a run's tool loop." };
         }
 
+        if (CoreVirtualToolPolicy.IsLoadSkill(wire.ToolId))
+        {
+            return await CoreSkillLoadTool.ExecuteAsync(_skillResources, scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsRecallHistory(wire.ToolId))
+        {
+            return _contextMemory is null
+                ? new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "Context memory service is unavailable." }
+                : await CoreRecallHistoryTool.ExecuteAsync(_contextMemory, scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsTinadecConfig(wire.ToolId))
+        {
+            return _tinadecConfig is null
+                ? new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "Workbench configuration tools are not available in this host." }
+                : await _tinadecConfig.ExecuteAsync(wire.ToolId, scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
         if (CoreVirtualToolPolicy.IsReadAttachment(wire.ToolId))
         {
             return _attachments is null
@@ -872,6 +1069,26 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         if (CoreVirtualToolPolicy.IsEnvironment(wire.ToolId))
         {
             return await ExecuteEnvironmentToolAsync(scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsExploration(wire.ToolId))
+        {
+            return await ExecuteExplorationToolAsync(scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsPlanLedger(wire.ToolId))
+        {
+            return await ExecutePlanLedgerToolAsync(scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsTraceSearch(wire.ToolId))
+        {
+            return await ExecuteTraceSearchAsync(scope, wire, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (CoreVirtualToolPolicy.IsRunDossier(wire.ToolId))
+        {
+            return await ExecuteRunDossierAsync(scope, wire, cancellationToken).ConfigureAwait(false);
         }
 
         if (!scope.SerializeWorkspaceWrites || !execution.MutatesWorkspace)
@@ -942,6 +1159,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         string[] requiredTools = [];
         string[] requiredCapabilities = [];
         string[] writeScope = [];
+        var worktree = false;
         if (wire.Params is { ValueKind: JsonValueKind.Object } parameters)
         {
             if (parameters.TryGetProperty("agent", out var agentElement) && agentElement.ValueKind == JsonValueKind.String)
@@ -952,6 +1170,8 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
                 title = titleElement.GetString()?.Trim();
             if (parameters.TryGetProperty("description", out var descriptionElement) && descriptionElement.ValueKind == JsonValueKind.String)
                 description = descriptionElement.GetString()?.Trim();
+            if (parameters.TryGetProperty("worktree", out var wtElement) && wtElement.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                worktree = wtElement.GetBoolean();
             successCriteria = ReadStringArray(parameters, "success_criteria");
             requiredTools = ReadStringArray(parameters, "required_tools");
             requiredCapabilities = ReadStringArray(parameters, "required_capabilities");
@@ -1033,6 +1253,7 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             required_tools = requiredTools,
             required_capabilities = requiredCapabilities,
             write_scope = writeScope.Length == 0 ? null : writeScope,
+            worktree = worktree ? (bool?)true : null,
             dispatched_by_tool_call = wire.ToolCallId,
             task_id = scope.TaskId
         });
@@ -1186,10 +1407,14 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         {
             if (string.Equals(toolId, WorktreeTools.Create, StringComparison.OrdinalIgnoreCase))
             {
+                var isRunLevelRoot = await IsRunLevelRootWorktreeTaskAsync(scope, execution.ToolCallKey, payload, cancellationToken).ConfigureAwait(false);
+                Guid? boundTaskId = isRunLevelRoot ? null : scope.TaskId;
                 var claim = new ResourceClaim(ResourceLeaseKinds.Worktree, key, Exclusive: true);
                 var decision = await _resourceLeases.AcquireAsync(new ResourceAcquireRequest(claim, scope.SessionId, scope.RunId,
-                    TaskId: null, AgentInstanceId: scope.AgentInstanceId,
-                    Reason: $"Worktree {key}{(branch is null ? "" : $" on {branch}")}, assigned to the run that created it.",
+                    TaskId: boundTaskId, AgentInstanceId: scope.AgentInstanceId,
+                    Reason: boundTaskId is null
+                        ? $"Worktree {key}{(branch is null ? "" : $" on {branch}")}, assigned to the run that created it."
+                        : $"Worktree {key}{(branch is null ? "" : $" on {branch}")}, assigned to task {boundTaskId:N}.",
                     Purpose: ResourceLeasePurposes.Assignment), cancellationToken).ConfigureAwait(false);
                 if (decision.Granted)
                 {
@@ -1230,6 +1455,54 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         {
             _logger.TryLogWarning(ex, "Worktree steward could not record {ToolId} of {Path} for run {RunId}.", toolId, key, scope.RunId);
         }
+    }
+
+    private async Task<bool> IsRunLevelRootWorktreeTaskAsync(
+        ToolInvocationScope scope,
+        string? toolCallKey,
+        JsonElement payload,
+        CancellationToken cancellationToken)
+    {
+        if (string.Equals(toolCallKey, "core-space-worktree", StringComparison.Ordinal)
+            || toolCallKey?.EndsWith(":call:core-space-worktree", StringComparison.Ordinal) == true
+            || scope.TaskId == Guid.Empty)
+            return true;
+        if (toolCallKey?.StartsWith("core-task-worktree", StringComparison.Ordinal) == true
+            || toolCallKey?.Contains(":call:core-task-worktree", StringComparison.Ordinal) == true
+            || (payload.TryGetProperty("task_scoped", out var ts) && ts.ValueKind == JsonValueKind.True))
+            return false;
+        try
+        {
+            var stored = await _lifecycle.GetCurrentRunCheckpointAsync(scope.RunId.ToString(), cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(stored?.Content)) return true;
+            using var doc = JsonDocument.Parse(stored.Content);
+            if ((!doc.RootElement.TryGetProperty("tasks", out var tasks) && !doc.RootElement.TryGetProperty("Tasks", out tasks))
+                || tasks.ValueKind != JsonValueKind.Array)
+                return true;
+            foreach (var item in tasks.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                if ((!item.TryGetProperty("taskId", out var tid) && !item.TryGetProperty("TaskId", out tid))
+                    || !Guid.TryParse(tid.GetString(), out var parsed) || parsed != scope.TaskId)
+                    continue;
+                if ((item.TryGetProperty("isSpacePreparation", out var prep) || item.TryGetProperty("IsSpacePreparation", out prep))
+                    && prep.ValueKind == JsonValueKind.True)
+                    return true;
+                var key = (item.TryGetProperty("taskKey", out var tk) || item.TryGetProperty("TaskKey", out tk))
+                    && tk.ValueKind == JsonValueKind.String ? tk.GetString() : null;
+                var hasParent = (item.TryGetProperty("dispatchedByTaskId", out var parentEl) || item.TryGetProperty("DispatchedByTaskId", out parentEl))
+                    && parentEl.ValueKind == JsonValueKind.String
+                    && !string.IsNullOrWhiteSpace(parentEl.GetString());
+                if (!hasParent && string.Equals(key, "solo", StringComparison.Ordinal))
+                    return true;
+                return false;
+            }
+        }
+        catch
+        {
+            // Fall back to run-level lease when checkpoint state cannot be inspected.
+        }
+        return true;
     }
 
     /// <summary>
@@ -1347,6 +1620,397 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         {
             return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = ex.Message };
         }
+    }
+
+    /// <summary>
+    /// Serves the exploration graph's tools (B1) inside the caller's own session: what has been recorded,
+    /// how much of the declared asset inventory is covered, and digests whose source stays in the evidence
+    /// archive. Tenant, workspace, session and run are the scope's, never arguments.
+    /// </summary>
+    private async Task<ToolWireResponseDto> ExecuteExplorationToolAsync(ToolInvocationScope scope, ToolWireRequestDto wire, CancellationToken cancellationToken)
+    {
+        if (_exploration is not { } graph)
+            return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "The exploration graph is not available in this host." };
+        var parameters = wire.Params ?? default;
+        ToolWireResponseDto Ok(object result) => new() { CallId = wire.ToolCallId, IsSuccess = true, Result = JsonSerializer.SerializeToElement(result) };
+        ToolWireResponseDto Error(string error) => new() { CallId = wire.ToolCallId, IsSuccess = false, Error = error };
+        string? Text(string name) =>
+            parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                && value.GetString()?.Trim() is { Length: > 0 } text ? text : null;
+        var exploration = new ExplorationScope(scope.TenantId, scope.WorkspaceId, scope.SessionId, scope.RunId, scope.TaskId, scope.AgentInstanceId);
+
+        static object DescribeNode(ExplorationNode node) => new
+        {
+            id = node.Id.ToString("N"),
+            kind = node.Kind,
+            title = node.Title,
+            content = node.Content,
+            asset_key = node.AssetKey,
+            evidence_refs = node.EvidenceRefs,
+            run_id = node.RunId?.ToString("N"),
+            task_id = node.TaskId?.ToString("N"),
+            agent_instance_id = node.AgentInstanceId?.ToString("N"),
+            author = node.Author,
+            created_at = node.CreatedAt
+        };
+        static object DescribeAsset(ExplorationAsset asset) => new { key = asset.Key, kind = asset.Kind, title = asset.Title };
+        static object DescribeCoverage(ExplorationCoverage coverage) => new
+        {
+            total = coverage.Total,
+            covered = coverage.Covered,
+            ratio = coverage.Ratio,
+            uncovered = coverage.Uncovered.Select(DescribeAsset).ToArray()
+        };
+
+        try
+        {
+            if (string.Equals(wire.ToolId, CoreVirtualToolPolicy.ExplorationViewToolId, StringComparison.OrdinalIgnoreCase))
+            {
+                Guid? runId = null;
+                if (Text("run_id") is { } runText)
+                {
+                    if (!Guid.TryParse(runText, out var parsed)) return Error($"'{runText}' is not a run id from exploration_view.");
+                    runId = parsed;
+                }
+                var limit = 20;
+                if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("limit", out var limitValue))
+                {
+                    if (limitValue.ValueKind != JsonValueKind.Number || !limitValue.TryGetInt32(out limit) || limit is < 1 or > 100)
+                        return Error("limit must be a number between 1 and 100.");
+                }
+                var nodes = await graph.QueryAsync(exploration,
+                    new ExplorationQuery(Text("kind"), runId, Text("asset_key"), limit), cancellationToken).ConfigureAwait(false);
+                return Ok(new { nodes = nodes.Select(DescribeNode).ToArray(), count = nodes.Count });
+            }
+
+            if (string.Equals(wire.ToolId, CoreVirtualToolPolicy.ExplorationRecordToolId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Text("kind") is not { } kind) return Error("exploration_record needs the kind of node: intent, fact, finding or hint.");
+                if (Text("title") is not { } title) return Error("exploration_record needs a title.");
+                string[]? refs = null;
+                if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("evidence_refs", out var refsValue))
+                {
+                    if (refsValue.ValueKind != JsonValueKind.Array) return Error("evidence_refs must be an array of strings.");
+                    var values = new List<string>();
+                    foreach (var item in refsValue.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String) return Error("evidence_refs must be an array of strings.");
+                        values.Add(item.GetString()!);
+                    }
+                    refs = values.ToArray();
+                }
+
+                // Assets declared by this call are the denominator; the recorded node may also name one it
+                // looked at. A node that cites no evidence can still be recorded, but only as a hint.
+                if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("assets", out var assetsValue))
+                {
+                    if (assetsValue.ValueKind != JsonValueKind.Array) return Error("assets must be an array of objects with key, kind and title.");
+                    foreach (var asset in assetsValue.EnumerateArray())
+                    {
+                        if (asset.ValueKind != JsonValueKind.Object) return Error("assets must be an array of objects with key, kind and title.");
+                        var key = asset.TryGetProperty("key", out var keyValue) && keyValue.ValueKind == JsonValueKind.String ? keyValue.GetString()?.Trim() : null;
+                        if (string.IsNullOrEmpty(key)) return Error("Each declared asset needs a key.");
+                        var assetKind = asset.TryGetProperty("kind", out var kindValue) && kindValue.ValueKind == JsonValueKind.String ? kindValue.GetString() : null;
+                        var assetTitle = asset.TryGetProperty("title", out var titleValue) && titleValue.ValueKind == JsonValueKind.String ? titleValue.GetString() : null;
+                        await graph.UpsertAssetAsync(exploration,
+                            new ExplorationAssetDraft(key, assetKind ?? ExplorationAssetKinds.Other, assetTitle), cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                var node = await graph.AppendNodeAsync(exploration, new ExplorationNodeDraft(
+                    kind, title, Text("content"), Text("asset_key"), refs, Text("source_key")), cancellationToken).ConfigureAwait(false);
+                if (node.AssetKey is { } assetKey)
+                {
+                    await graph.UpsertAssetAsync(exploration,
+                        new ExplorationAssetDraft(assetKey, Text("asset_kind") ?? ExplorationAssetKinds.Other, title), cancellationToken).ConfigureAwait(false);
+                }
+                var coverage = await graph.CoverageAsync(exploration, cancellationToken).ConfigureAwait(false);
+                return Ok(new { recorded = true, node = DescribeNode(node), coverage = DescribeCoverage(coverage) });
+            }
+
+            if (string.Equals(wire.ToolId, CoreVirtualToolPolicy.ExplorationLinkToolId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Text("from_node_id") is not { } fromText || !Guid.TryParse(fromText, out var fromId))
+                    return Error("exploration_link needs from_node_id, an id exploration_view returned.");
+                if (Text("to_node_id") is not { } toText || !Guid.TryParse(toText, out var toId))
+                    return Error("exploration_link needs to_node_id, an id exploration_view returned.");
+                if (Text("kind") is not { } kind) return Error($"exploration_link needs a kind: {string.Join(", ", ExplorationEdgeKinds.All)}.");
+                var edge = await graph.AppendEdgeAsync(exploration,
+                    new ExplorationEdgeDraft(fromId, toId, kind, Text("label"), Text("source_key")), cancellationToken).ConfigureAwait(false);
+                return Ok(new { linked = true, edge = new { id = edge.Id.ToString("N"), from_node_id = edge.FromNodeId.ToString("N"), to_node_id = edge.ToNodeId.ToString("N"), kind = edge.Kind, label = edge.Label } });
+            }
+
+            if (string.Equals(wire.ToolId, CoreVirtualToolPolicy.ExplorationCoverageToolId, StringComparison.OrdinalIgnoreCase))
+            {
+                var coverage = await graph.CoverageAsync(exploration, cancellationToken).ConfigureAwait(false);
+                return Ok(DescribeCoverage(coverage));
+            }
+
+            if (Text("title") is not { } digestTitle) return Error("exploration_digest needs a title.");
+            if (Text("text") is not { } digestText) return Error("exploration_digest needs the text it folds.");
+            var digest = await graph.DigestAsync(exploration,
+                new ExplorationDigestDraft(digestTitle, digestText, Text("summary"), Text("source_key")), cancellationToken).ConfigureAwait(false);
+            return Ok(new { node_id = digest.NodeId.ToString("N"), evidence_id = digest.EvidenceId.ToString("N") });
+        }
+        catch (ArgumentException ex)
+        {
+            return Error(ex.Message);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Error(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Serves the run's shared plan (B2). The ledger scope is the call's own: a worker can only
+    /// claim or update intents of the run it is executing, and the ledger refuses a transition by
+    /// anyone but the instance that claimed the intent.
+    /// </summary>
+    private async Task<ToolWireResponseDto> ExecutePlanLedgerToolAsync(ToolInvocationScope scope, ToolWireRequestDto wire, CancellationToken cancellationToken)
+    {
+        if (_planLedger is not { } ledger)
+            return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "The plan ledger is not available in this host." };
+        var parameters = wire.Params ?? default;
+        ToolWireResponseDto Ok(object result) => new() { CallId = wire.ToolCallId, IsSuccess = true, Result = JsonSerializer.SerializeToElement(result) };
+        ToolWireResponseDto Error(string error) => new() { CallId = wire.ToolCallId, IsSuccess = false, Error = error };
+        string? Text(string name) =>
+            parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                && value.GetString()?.Trim() is { Length: > 0 } text ? text : null;
+        static object DescribeIntent(PlanIntent intent) => new
+        {
+            id = intent.Id.ToString("N"),
+            ordinal = intent.Ordinal,
+            title = intent.Title,
+            content = intent.Content,
+            status = intent.Status,
+            task_id = intent.TaskId?.ToString("N"),
+            claimed_by_agent_instance_id = intent.ClaimedByAgentInstanceId?.ToString("N"),
+            evidence_refs = intent.EvidenceRefs,
+            note = intent.Note,
+            updated_at = intent.UpdatedAt
+        };
+        var ledgerScope = new PlanLedgerScope(
+            scope.TenantId, scope.WorkspaceId, scope.SessionId, scope.RunId, scope.TaskId, scope.AgentInstanceId);
+
+        try
+        {
+            if (CoreVirtualToolPolicy.IsPlanLedgerRead(wire.ToolId))
+            {
+                var status = Text("status");
+                if (status is not null && !PlanIntentStatuses.IsKnown(status))
+                    return Error($"status must be one of {string.Join(", ", PlanIntentStatuses.All)}.");
+                var intents = await ledger.ListAsync(ledgerScope, status, cancellationToken).ConfigureAwait(false);
+                return Ok(new { intents = intents.Select(DescribeIntent).ToArray(), count = intents.Count });
+            }
+
+            var action = Text("action")?.ToLowerInvariant();
+            if (action == "add")
+            {
+                if (Text("title") is not { } title) return Error("adding an intent needs a title.");
+                var added = await ledger.AddAsync(ledgerScope,
+                    [new PlanIntentDraft(title, Text("content"))], cancellationToken).ConfigureAwait(false);
+                return Ok(new { updated = true, intent = DescribeIntent(added[0]) });
+            }
+            if (action is not ("claim" or "complete" or "block"))
+                return Error("action must be add, claim, complete or block.");
+            if (Text("intent_id") is not { } intentText || !Guid.TryParse(intentText, out var intentId))
+                return Error("claim, complete and block need intent_id, an id plan_ledger_read returned.");
+
+            var note = Text("note");
+            var intent = action switch
+            {
+                "claim" => await ledger.ClaimAsync(ledgerScope, intentId, cancellationToken).ConfigureAwait(false),
+                "complete" => await ledger.CompleteAsync(ledgerScope, intentId, note, cancellationToken).ConfigureAwait(false),
+                _ => note is null
+                    ? throw new ArgumentException("block needs note: the reason the intent cannot proceed.")
+                    : await ledger.BlockAsync(ledgerScope, intentId, note, cancellationToken).ConfigureAwait(false),
+            };
+            return Ok(new { updated = true, intent = DescribeIntent(intent) });
+        }
+        catch (PlanLedgerDeniedException ex)
+        {
+            return Error(ex.Message);
+        }
+        catch (ArgumentException ex)
+        {
+            return Error(ex.Message);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Error(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Serves cross-worker trace search (B4) inside the caller's own run. The frozen
+    /// <c>trace_result_limit</c> is the ceiling; a model-supplied limit can only narrow it. The
+    /// feature is re-checked here because admission alone cannot protect a host whose frozen body
+    /// predates the tool.
+    /// </summary>
+    private async Task<ToolWireResponseDto> ExecuteTraceSearchAsync(ToolInvocationScope scope, ToolWireRequestDto wire, CancellationToken cancellationToken)
+    {
+        if (!ModeRuntimePolicyRegistry.Has(scope.RuntimePolicy, ModeRuntimePolicyRegistry.CrossWorkerTraceFeature))
+            return new ToolWireResponseDto
+            {
+                CallId = wire.ToolCallId,
+                IsSuccess = false,
+                Error = "trace_search requires the cross_worker_trace runtime feature."
+            };
+        if (_runTraceSearch is not { } trace)
+            return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "Trace search is not available in this host." };
+
+        var parameters = wire.Params ?? default;
+        ToolWireResponseDto Ok(object result) => new() { CallId = wire.ToolCallId, IsSuccess = true, Result = JsonSerializer.SerializeToElement(result) };
+        ToolWireResponseDto Error(string error) => new() { CallId = wire.ToolCallId, IsSuccess = false, Error = error };
+        string? Text(string name) =>
+            parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                && value.GetString()?.Trim() is { Length: > 0 } text ? text : null;
+        Guid? Id(string name)
+        {
+            var text = Text(name);
+            if (text is null) return null;
+            return Guid.TryParse(text, out var id) ? id : Guid.Empty;
+        }
+
+        var taskId = Id("task_id");
+        if (taskId == Guid.Empty) return Error("task_id must be an id from this run's tasks.");
+        var agentId = Id("agent_instance_id");
+        if (agentId == Guid.Empty) return Error("agent_instance_id must be an instance id from this run.");
+
+        var limit = AutonomousExplorationSettings.From(scope.RuntimePolicy?.Settings).TraceResultLimit;
+        if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("limit", out var limitValue))
+        {
+            if (limitValue.ValueKind != JsonValueKind.Number || !limitValue.TryGetInt32(out var requested) || requested < 1)
+                return Error("limit must be a positive number.");
+            limit = Math.Min(requested, limit);
+        }
+
+        try
+        {
+            var result = await trace.SearchAsync(new RunTraceQuery(
+                scope.TenantId, scope.WorkspaceId, scope.SessionId, scope.RunId,
+                taskId, agentId, Text("query"), limit), cancellationToken).ConfigureAwait(false);
+            return Ok(new
+            {
+                limit = result.Limit,
+                truncated = result.Truncated,
+                events = result.Events.Select(item => new
+                {
+                    event_id = item.EventId,
+                    event_type = item.EventType,
+                    timestamp = item.Timestamp,
+                    summary = item.Summary,
+                    payload = item.PayloadJson,
+                }).ToArray(),
+                tools = result.Tools.Select(item => new
+                {
+                    agent_instance_id = item.AgentInstanceId.ToString("N"),
+                    created_at = item.CreatedAt,
+                    execution = item.Preview,
+                }).ToArray(),
+                evidence = result.Evidence.Select(hit => new
+                {
+                    evidence_id = hit.EvidenceId,
+                    kind = hit.Kind,
+                    title = hit.Title,
+                    author = hit.Author,
+                    task_id = hit.TaskId,
+                    matched_by = hit.MatchedBy,
+                    created_at = hit.CreatedAt,
+                    snippet = hit.Snippet,
+                }).ToArray(),
+            });
+        }
+        catch (ArgumentException ex)
+        {
+            return Error(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// B9: one run's dossier, assembled by Core from the run's own records. The feature gate is the
+    /// same one pack admission checks, so a mode that never declared <c>run_dossier</c> cannot reach
+    /// it even if an agent's frozen grant happens to name the id.
+    /// </summary>
+    private async Task<ToolWireResponseDto> ExecuteRunDossierAsync(ToolInvocationScope scope, ToolWireRequestDto wire, CancellationToken cancellationToken)
+    {
+        if (!ModeRuntimePolicyRegistry.Has(scope.RuntimePolicy, ModeRuntimePolicyRegistry.RunDossierFeature))
+            return new ToolWireResponseDto
+            {
+                CallId = wire.ToolCallId,
+                IsSuccess = false,
+                Error = "run_dossier requires the run_dossier runtime feature."
+            };
+        if (_runDossier is not { } dossier)
+            return new ToolWireResponseDto { CallId = wire.ToolCallId, IsSuccess = false, Error = "The run dossier is not available in this host." };
+
+        var parameters = wire.Params ?? default;
+        ToolWireResponseDto Ok(object result) => new() { CallId = wire.ToolCallId, IsSuccess = true, Result = JsonSerializer.SerializeToElement(result) };
+        ToolWireResponseDto Error(string error) => new() { CallId = wire.ToolCallId, IsSuccess = false, Error = error };
+
+        var limit = 20;
+        if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("limit", out var limitValue))
+        {
+            if (limitValue.ValueKind != JsonValueKind.Number || !limitValue.TryGetInt32(out var requested) || requested < 1)
+                return Error("limit must be a positive number.");
+            limit = Math.Min(requested, CoreVirtualToolPolicy.RunDossierSectionLimit);
+        }
+
+        var result = await dossier.BuildAsync(
+            new RunDossierQuery(scope.TenantId, scope.WorkspaceId, scope.SessionId, scope.RunId, limit),
+            cancellationToken).ConfigureAwait(false);
+        if (result is null) return Error("No run with that id is visible from this session.");
+
+        return Ok(new
+        {
+            run = new
+            {
+                run_id = result.Run.RunId,
+                status = result.Run.Status,
+                run_kind = result.Run.RunKind,
+                permission_mode = result.Run.PermissionMode,
+                started_at = result.Run.StartedAt,
+                completed_at = result.Run.CompletedAt,
+                summary = result.Run.Summary,
+                terminal_error_category = result.Run.TerminalErrorCategory,
+            },
+            tasks = result.Tasks.Select(task => new
+            {
+                task_key = task.TaskKey,
+                lane_key = task.LaneKey,
+                status = task.Status,
+                summary = task.Summary,
+                evidence = task.Evidence,
+            }).ToArray(),
+            intents = result.Intents.Select(intent => new
+            {
+                ordinal = intent.Ordinal,
+                title = intent.Title,
+                status = intent.Status,
+                note = intent.Note,
+                evidence_refs = intent.EvidenceRefs,
+            }).ToArray(),
+            findings = result.Findings.Select(finding => new
+            {
+                kind = finding.Kind,
+                title = finding.Title,
+                content = finding.Content,
+                evidence_refs = finding.EvidenceRefs,
+                author = finding.Author,
+            }).ToArray(),
+            open_questions = result.OpenQuestions,
+            notes = result.Notes,
+            totals = new
+            {
+                tasks = result.Totals.Tasks,
+                intents = result.Totals.Intents,
+                findings = result.Totals.Findings,
+                open_questions = result.Totals.OpenQuestions,
+                evidence_refs = result.Totals.EvidenceRefs,
+                truncated = result.Totals.Truncated,
+            },
+        });
     }
 
     /// <summary>
@@ -1507,7 +2171,11 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
             scope.ExecutionRoot,
             command,
             status,
-            DateTimeOffset.UtcNow));
+            DateTimeOffset.UtcNow,
+            // The creating call's own frozen context. Reconstructing one from the run's frozen
+            // configuration would be a second derivation that can hash differently and land the
+            // control call on a Tools process that has never heard of this session.
+            scope.ToolExecutionContext));
     }
 
     private async Task<(ToolManifestEntryDto? Entry, string? Error)> FindV2ToolAsync(ToolInvocationScope scope, string toolId, CancellationToken cancellationToken)
@@ -1857,7 +2525,15 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         AuthorizationDecisionId = execution.AuthorizationDecisionId?.ToString() ?? authorization.AuthorizationDecisionId?.ToString(),
         Attempt = execution.Attempt,
         ErrorCategory = authorization.ErrorCategory,
-        Message = authorization.Message
+        Message = authorization.Message,
+        Outcome = execution.Outcome ?? (authorization.Status == ToolDispatchStatus.Blocked ? ToolOutcomes.Blocked : null),
+        Retryable = execution.Retryable,
+        PolicyRef = execution.PolicyRef ?? (authorization.AuthorizationDecisionId is { } decision && decision != Guid.Empty
+            ? $"authorization_decision:{decision:N}"
+            : authorization.ErrorCategory is { Length: > 0 } reason ? $"policy:{reason}" : null),
+        AgentGuidance = execution.AgentGuidance ?? (authorization.Status == ToolDispatchStatus.Blocked
+            ? "Policy denied this call; do not retry it with the same arguments. Change the request or report the blockage."
+            : null)
     };
 
     private sealed record DispatchAuthorization(
@@ -1907,8 +2583,24 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         AuthorizationDecisionId = execution.AuthorizationDecisionId?.ToString(),
         Attempt = execution.Attempt,
         ErrorCategory = execution.ErrorCategory,
-        Message = execution.SafeErrorMessage
+        Message = execution.SafeErrorMessage,
+        Outcome = execution.Outcome,
+        Retryable = execution.Retryable,
+        PolicyRef = execution.PolicyRef,
+        AgentGuidance = execution.AgentGuidance
     };
+
+    /// <summary>B5: a policy refusal is never retryable and names the decision that refused it.</summary>
+    private static ToolOutcomeAttribution BlockedAttribution(DispatchAuthorization authorization) => new(
+        ToolOutcomes.Blocked,
+        Retryable: false,
+        authorization.AuthorizationDecisionId is { } decision && decision != Guid.Empty
+            ? $"authorization_decision:{decision:N}"
+            : authorization.ErrorCategory is { Length: > 0 } reason ? $"policy:{reason}" : null,
+        string.Equals(authorization.ErrorCategory, RunErrorTaxonomy.ApproverRejected, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(authorization.Message)
+            ? $"The user rejected this tool call with feedback: {authorization.Message}"
+            : "Policy denied this call; do not retry it with the same arguments. Change the request or report the blockage.");
 
     /// <summary>
     /// Top-level string arguments as a lookup for <see cref="ResourceClaimResolver"/>. Only strings
@@ -1944,7 +2636,11 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         AuthorizationDecisionId = execution?.AuthorizationDecisionId?.ToString(),
         Attempt = execution?.Attempt ?? 0,
         ErrorCategory = errorCategory,
-        Message = message
+        Message = message,
+        Outcome = execution?.Outcome,
+        Retryable = execution?.Retryable,
+        PolicyRef = execution?.PolicyRef,
+        AgentGuidance = execution?.AgentGuidance
     };
 
     /// <summary>
@@ -2020,6 +2716,26 @@ public sealed class ToolDispatcher : ILeaseFencedToolDispatcher
         "critical" => 4,
         _ => int.MaxValue
     };
+
+    private static JsonElement EnrichToolResultObject(JsonElement? current, Action<JsonObject> mutate)
+    {
+        JsonObject target;
+        if (current is { ValueKind: JsonValueKind.Object } obj)
+        {
+            target = JsonNode.Parse(obj.GetRawText()) as JsonObject ?? new JsonObject();
+        }
+        else
+        {
+            target = new JsonObject
+            {
+                ["value"] = current is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null } val
+                    ? JsonNode.Parse(val.GetRawText())
+                    : null
+            };
+        }
+        mutate(target);
+        return JsonSerializer.Deserialize<JsonElement>(target.ToJsonString());
+    }
 }
 
 /// <summary>Canonical parameters hashing shared by dispatch and approval consumption.</summary>

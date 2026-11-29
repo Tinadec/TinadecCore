@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,7 +10,7 @@ using TinadecCore.Persistence;
 
 namespace TinadecCore.Lifecycle;
 
-public sealed class StorageLifecycleService : IStorageMigrationParticipant
+public sealed class StorageLifecycleService : IStorageMigrationParticipant, IRunStreamPublicationSource
 {
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> RunLocks = new();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -20,6 +20,76 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
     private readonly StoragePaths _paths;
     private readonly StorageDiagnostics _diagnostics;
     private readonly ITenantContextAccessor _tenant;
+    private readonly object _eventSignalGate = new();
+    private TaskCompletionSource<bool> _eventSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _streamListenersGate = new();
+    private Action<Guid, DurableRunStreamChunk>[] _streamListeners = [];
+
+    public IDisposable SubscribeRunStream(Action<Guid, DurableRunStreamChunk> listener)
+    {
+        ArgumentNullException.ThrowIfNull(listener);
+        lock (_streamListenersGate)
+        {
+            _streamListeners = [.. _streamListeners, listener];
+        }
+        return new RunStreamSubscription(this, listener);
+    }
+
+    private void UnsubscribeRunStream(Action<Guid, DurableRunStreamChunk> listener)
+    {
+        lock (_streamListenersGate)
+        {
+            var idx = Array.IndexOf(_streamListeners, listener);
+            if (idx < 0) return;
+            if (_streamListeners.Length == 1)
+            {
+                _streamListeners = [];
+                return;
+            }
+            var next = new Action<Guid, DurableRunStreamChunk>[_streamListeners.Length - 1];
+            Array.Copy(_streamListeners, 0, next, 0, idx);
+            Array.Copy(_streamListeners, idx + 1, next, idx, _streamListeners.Length - idx - 1);
+            _streamListeners = next;
+        }
+    }
+
+    private void NotifyRunStreamListeners(Guid runId, DurableRunStreamChunk chunk)
+    {
+        var listeners = Volatile.Read(ref _streamListeners);
+        foreach (var listener in listeners)
+        {
+            try { listener(runId, chunk); } catch { /* stream observers must never fault durable persistence */ }
+        }
+    }
+
+    private sealed class RunStreamSubscription(StorageLifecycleService owner, Action<Guid, DurableRunStreamChunk> listener) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                owner.UnsubscribeRunStream(listener);
+        }
+    }
+
+    public Task GetEventSignalTask()
+    {
+        lock (_eventSignalGate)
+        {
+            return _eventSignal.Task;
+        }
+    }
+
+    private void SignalEventSubscribers()
+    {
+        TaskCompletionSource<bool> previous;
+        lock (_eventSignalGate)
+        {
+            previous = _eventSignal;
+            _eventSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        previous.TrySetResult(true);
+    }
 
     public StorageLifecycleService(
         IDbContextFactory<LifecycleDbContext> dbFactory,
@@ -88,8 +158,8 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         Guid? parentRunId = null;
         Guid? parentTaskId = null;
         var runKind = string.IsNullOrWhiteSpace(options?.RunKind) ? "root" : options!.RunKind.Trim().ToLowerInvariant();
-        if (runKind is not ("root" or "execution_child" or "correction_reopen"))
-            throw new ArgumentException("RunKind must be root, execution_child, or correction_reopen.", nameof(options));
+        if (runKind is not ("root" or "execution_child" or "correction_reopen" or "side_question"))
+            throw new ArgumentException("RunKind must be root, execution_child, correction_reopen, or side_question.", nameof(options));
         if (!string.IsNullOrWhiteSpace(options?.ParentRunId))
         {
             if (!Guid.TryParse(options.ParentRunId, out var parsedParentRun) || parsedParentRun == Guid.Empty)
@@ -101,7 +171,7 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                     throw new ArgumentException("An execution child requires valid parent_task_id.", nameof(options));
                 parsedParentTask = taskId;
             }
-            else if (runKind != "correction_reopen")
+            else if (runKind is not ("correction_reopen" or "side_question"))
             {
                 throw new ArgumentException("Only execution children may declare a parent task.", nameof(options));
             }
@@ -468,19 +538,43 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                 RelativeFilePath = Path.Combine("events", runId + ".events.jsonl"), ByteOffset = location.Offset,
                 ByteLength = location.Length, Timestamp = timestamp, IdempotencyKey = idempotencyKey
             };
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            db.EventIndex.Add(index);
-            run.LastEventSequence = sequence;
-            run.LastEventAt = timestamp;
-            run.UpdatedAt = timestamp;
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return index;
+            // Only the transaction is retried. AppendLineAsync above already wrote the journal
+            // line, so re-running it would leave an orphan line for reconcile to skip; the index
+            // record and its sequence are stable, and the run head is set by a keyed update
+            // rather than through the pre-read's tracked entity.
+            var persisted = await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
+            {
+                await using var txDb = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+                await using var transaction = await txDb.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+                txDb.EventIndex.Add(index);
+                await txDb.Runs.Where(x => x.Id == runId).ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.LastEventSequence, sequence)
+                    .SetProperty(x => x.LastEventAt, timestamp)
+                    .SetProperty(x => x.UpdatedAt, timestamp), ct).ConfigureAwait(false);
+                await txDb.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return index;
+            }, cancellationToken).ConfigureAwait(false);
+            SignalEventSubscribers();
+            return persisted;
         }
         finally { gate.Release(); }
     }
 
-    public async Task<IReadOnlyList<EventEnvelope>> ReplayEventsAsync(Guid? sessionId, long afterSequence, CancellationToken cancellationToken = default)
+    /// <param name="eventTypes">
+    /// Narrows the replay in the index query. A projection that needs a handful of event kinds
+    /// should name them: most of a session's rows are model output deltas, and every row that
+    /// survives the query costs a journal read.
+    /// </param>
+    public async Task<IReadOnlyList<EventEnvelope>> ReplayEventsAsync(Guid? sessionId, long afterSequence, CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? eventTypes = null)
+    {
+        var rows = await SqliteTransientRetry.ReadAsync(token => ReplayRowsAsync(sessionId, afterSequence, eventTypes, token), cancellationToken).ConfigureAwait(false);
+        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<List<EventIndexRecord>> ReplayRowsAsync(Guid? sessionId, long afterSequence,
+        IReadOnlyCollection<string>? eventTypes, CancellationToken cancellationToken)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
         var query = db.EventIndex.AsNoTracking().Where(x => x.Sequence > afterSequence);
@@ -490,91 +584,148 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             if (session is null) return [];
             query = query.Where(x => x.SessionId == id && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId);
         }
-        var rows = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+        if (eventTypes?.ToArray() is { } types) query = query.Where(x => types.Contains(x.EventType));
+        return await query.ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// One run's events inside one session, filtered in the index query so a caller that
     /// asks about a single run does not materialise the whole session journal.
     /// </summary>
-    public async Task<IReadOnlyList<EventEnvelope>> ReplayRunEventsAsync(Guid sessionId, Guid runId, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<EventEnvelope>> ReplayRunEventsAsync(Guid sessionId, Guid runId, CancellationToken cancellationToken = default,
+        IReadOnlyCollection<string>? eventTypes = null)
+    {
+        var rows = await SqliteTransientRetry.ReadAsync(token => ReplayRunRowsAsync(sessionId, runId, eventTypes, token), cancellationToken).ConfigureAwait(false);
+        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<List<EventIndexRecord>> ReplayRunRowsAsync(Guid sessionId, Guid runId,
+        IReadOnlyCollection<string>? eventTypes, CancellationToken cancellationToken)
     {
         var session = await _sessions.FindAsync(sessionId, cancellationToken).ConfigureAwait(false);
         if (session is null) return [];
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var rows = await db.EventIndex.AsNoTracking()
+        var query = db.EventIndex.AsNoTracking()
             .Where(x => x.SessionId == sessionId && x.RunId == runId
-                && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId)
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+                && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId);
+        if (eventTypes?.ToArray() is { } types) query = query.Where(x => types.Contains(x.EventType));
+        return await query.ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Incremental follow query for long-lived SSE loops. The watermark is a
-    /// wall-clock lower bound on the event index, so each call reads only rows
-    /// committed at or after that instant instead of rescanning the whole
-    /// session journal. Callers keep a small overlap window and de-duplicate
-    /// by per-run sequence because sequences are allocated per run.
-    /// ponytail: timestamp watermark suits the local single-host store; a global
-    /// monotonic sequence column is the upgrade path if a multi-host PostgreSQL
-    /// deployment ever needs strict cursor semantics.
+    /// Incremental follow query for long-lived SSE loops. Sequences are allocated per run and
+    /// committed in order under the run's append gate, together with the run's
+    /// <c>last_event_sequence</c>, so "what is new" is exactly the rows past each run's
+    /// watermark: one read of the runs' sequence heads, then an indexed (run_id, sequence)
+    /// range read for the runs that moved. The previous timestamp watermark could not be
+    /// compared in SQLite and re-read every index row of the session (or, unfiltered, of the
+    /// whole scope) on every 200 ms tick.
     /// </summary>
-    public async Task<IReadOnlyList<EventEnvelope>> FollowEventsAsync(Guid? sessionId, DateTimeOffset sinceUtc, CancellationToken cancellationToken = default)
+    /// <param name="watermarks">
+    /// Highest sequence already read per run. Advanced to the highest index row read, including
+    /// a row whose journal line cannot be materialised, so a damaged line is read once and not
+    /// on every tick.
+    /// </param>
+    public async Task<IReadOnlyList<EventEnvelope>> FollowEventsAsync(Guid? sessionId, IDictionary<Guid, long> watermarks, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(watermarks);
+        // The caller's watermarks advance only after the whole read succeeds. A retry that began
+        // from a half-advanced map would skip the rows the failed attempt had already read, and
+        // the subscriber would never see them. Materialising stays outside the retry: it reads
+        // the journal, not the database, so it cannot raise a transient SQLite error.
+        var advanced = new Dictionary<Guid, long>();
+        var rows = await SqliteTransientRetry.ReadAsync(async token =>
+        {
+            advanced.Clear();
+            return await FollowRowsAsync(sessionId, watermarks, advanced, token).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        foreach (var (runId, sequence) in advanced) watermarks[runId] = sequence;
+        return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<List<EventIndexRecord>> FollowRowsAsync(Guid? sessionId, IDictionary<Guid, long> watermarks,
+        IDictionary<Guid, long> advanced, CancellationToken cancellationToken)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var query = db.EventIndex.AsNoTracking().AsQueryable();
+        var runs = db.Runs.AsNoTracking();
         if (sessionId is { } id)
         {
             var session = await _sessions.FindAsync(id, cancellationToken).ConfigureAwait(false);
             if (session is null) return [];
-            query = query.Where(x => x.SessionId == id && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId);
+            runs = runs.Where(x => x.SessionId == id && x.TenantId == session.TenantId && x.WorkspaceId == session.WorkspaceId);
         }
-        // ponytail: EF Core SQLite cannot translate DateTimeOffset comparisons
-        // (see ListLeaseEligibleRunsAsync), so the watermark filters in memory
-        // over slim index projections; file bodies are read only for surviving rows.
-        var candidates = await query
-            .Select(x => new EventIndexRecord { RunId = x.RunId, Sequence = x.Sequence, Timestamp = x.Timestamp, ByteOffset = x.ByteOffset, ByteLength = x.ByteLength })
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        return await MaterializeAsync(candidates.Where(x => x.Timestamp >= sinceUtc).ToList(), cancellationToken).ConfigureAwait(false);
+        var heads = await runs.Select(x => new { x.Id, x.LastEventSequence }).ToListAsync(cancellationToken).ConfigureAwait(false);
+        var rows = new List<EventIndexRecord>();
+        foreach (var head in heads)
+        {
+            watermarks.TryGetValue(head.Id, out var seen);
+            if (head.LastEventSequence <= seen) continue;
+            var query = db.EventIndex.AsNoTracking().Where(x => x.RunId == head.Id && x.Sequence > seen);
+            if (sessionId is { } scoped) query = query.Where(x => x.SessionId == scoped);
+            var fresh = await query
+                .Select(x => new EventIndexRecord { RunId = x.RunId, Sequence = x.Sequence, Timestamp = x.Timestamp, ByteOffset = x.ByteOffset, ByteLength = x.ByteLength })
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            if (fresh.Count == 0) continue;
+            advanced[head.Id] = fresh.Max(x => x.Sequence);
+            rows.AddRange(fresh);
+        }
+        return rows;
     }
 
     private async Task<List<EventEnvelope>> MaterializeAsync(List<EventIndexRecord> rows, CancellationToken cancellationToken)
     {
         rows = rows.OrderBy(x => x.Timestamp).ThenBy(x => x.Sequence).ToList();
         var events = new List<EventEnvelope>(rows.Count);
-        foreach (var row in rows)
+        // One handle per run journal for the whole pass. Opening a file is the dominant cost on
+        // Windows (measured: 1,295 rows of one session 692 ms with an open per row, 40 ms with an
+        // open per journal), and a session replay reads the same few journals hundreds of times.
+        var journals = new Dictionary<Guid, FileStream?>();
+        try
         {
-            var filePath = _paths.EventLog(row.RunId);
-            if (!File.Exists(filePath)) continue;
-            await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            stream.Seek(row.ByteOffset, SeekOrigin.Begin);
-            var bytes = new byte[row.ByteLength];
-            var read = 0;
-            while (read < bytes.Length)
+            foreach (var row in rows)
             {
-                var count = await stream.ReadAsync(bytes.AsMemory(read), cancellationToken).ConfigureAwait(false);
-                if (count == 0) break;
-                read += count;
+                if (!journals.TryGetValue(row.RunId, out var stream))
+                {
+                    var filePath = _paths.EventLog(row.RunId);
+                    stream = File.Exists(filePath)
+                        ? new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)
+                        : null;
+                    journals[row.RunId] = stream;
+                }
+                if (stream is null) continue;
+                stream.Seek(row.ByteOffset, SeekOrigin.Begin);
+                var bytes = new byte[row.ByteLength];
+                var read = 0;
+                while (read < bytes.Length)
+                {
+                    var count = await stream.ReadAsync(bytes.AsMemory(read), cancellationToken).ConfigureAwait(false);
+                    if (count == 0) break;
+                    read += count;
+                }
+                if (read != bytes.Length) continue;
+                EventFileRecord? record;
+                try
+                {
+                    record = JsonSerializer.Deserialize<EventFileRecord>(bytes, JsonOptions);
+                }
+                catch (JsonException)
+                {
+                    // 与 ReconcileAsync 同一容错口径：单个损坏/错位的事件行（追加写入途中
+                    // 进程被强杀，或 event_index 的 ByteOffset/ByteLength 与文件实际字节错位）
+                    // 不得让整个 replay/follow 端点 500——那会打断整条事件流，聊天与运行状态
+                    // 全部不可见。文件行本身通常仍合法（ReconcileAsync 启动时按换行重建索引会
+                    // 补齐缺失行），这里只跳过索引错位的单行并留痕，保持事件流可用。
+                    _diagnostics.Add($"Ignoring malformed JSONL record for run {row.RunId} at byte {row.ByteOffset}.");
+                    continue;
+                }
+                if (record is null) continue;
+                events.Add(new EventEnvelope { Version = record.Version, EventId = record.EventId.ToString(), EventType = record.EventType, Timestamp = record.Timestamp, SessionId = record.SessionId.ToString(), RunId = record.RunId.ToString(), Payload = new Dictionary<string, object?> { ["sequence"] = record.Sequence, ["summary"] = record.Summary, ["severity"] = record.Severity, ["payload"] = record.Payload } });
             }
-            if (read != bytes.Length) continue;
-            EventFileRecord? record;
-            try
-            {
-                record = JsonSerializer.Deserialize<EventFileRecord>(bytes, JsonOptions);
-            }
-            catch (JsonException)
-            {
-                // 与 ReconcileAsync 同一容错口径：单个损坏/错位的事件行（追加写入途中
-                // 进程被强杀，或 event_index 的 ByteOffset/ByteLength 与文件实际字节错位）
-                // 不得让整个 replay/follow 端点 500——那会打断整条事件流，聊天与运行状态
-                // 全部不可见。文件行本身通常仍合法（ReconcileAsync 启动时按换行重建索引会
-                // 补齐缺失行），这里只跳过索引错位的单行并留痕，保持事件流可用。
-                _diagnostics.Add($"Ignoring malformed JSONL record for run {row.RunId} at byte {row.ByteOffset}.");
-                continue;
-            }
-            if (record is null) continue;
-            events.Add(new EventEnvelope { Version = record.Version, EventId = record.EventId.ToString(), EventType = record.EventType, Timestamp = record.Timestamp, SessionId = record.SessionId.ToString(), RunId = record.RunId.ToString(), Payload = new Dictionary<string, object?> { ["sequence"] = record.Sequence, ["summary"] = record.Summary, ["severity"] = record.Severity, ["payload"] = record.Payload } });
+        }
+        finally
+        {
+            foreach (var stream in journals.Values)
+                if (stream is not null) await stream.DisposeAsync().ConfigureAwait(false);
         }
         return events;
     }
@@ -591,41 +742,25 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
     public async Task<IReadOnlyList<Guid>> ListCancelledRunsMissingTerminalStreamAsync(
         CancellationToken cancellationToken = default)
     {
+        // One correlated query instead of listing every cancelled run and sending the whole id
+        // list back: this runs every 15 s for each mounted scope and the run history only grows.
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var cancelled = await db.Runs.AsNoTracking()
-            .Where(x => x.Status == "cancelled" && x.TurnId != null)
+        return await db.Runs.AsNoTracking()
+            .Where(x => x.Status == "cancelled" && x.TurnId != null
+                && !db.RunStream.Any(stream => stream.RunId == x.Id && stream.Kind == "done" && stream.FinishReason == "cancelled"))
             .Select(x => x.Id)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
-        if (cancelled.Count == 0) return [];
-
-        var closed = await db.RunStream.AsNoTracking()
-            .Where(x => cancelled.Contains(x.RunId)
-                && x.Kind == "done"
-                && x.FinishReason == "cancelled")
-            .Select(x => x.RunId)
-            .Distinct()
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        var closedSet = closed.ToHashSet();
-        return cancelled.Where(id => !closedSet.Contains(id)).ToArray();
     }
 
     public async Task<IReadOnlyList<Guid>> ListFailedRunsMissingTerminalStreamAsync(
         CancellationToken cancellationToken = default)
     {
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var failed = await db.Runs.AsNoTracking()
-            .Where(x => x.Status == "failed" && x.TurnId != null)
+        return await db.Runs.AsNoTracking()
+            .Where(x => x.Status == "failed" && x.TurnId != null
+                && !db.RunStream.Any(stream => stream.RunId == x.Id && stream.Kind == "error"))
             .Select(x => x.Id)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
-        if (failed.Count == 0) return [];
-
-        var closed = await db.RunStream.AsNoTracking()
-            .Where(x => failed.Contains(x.RunId) && x.Kind == "error")
-            .Select(x => x.RunId)
-            .Distinct()
-            .ToListAsync(cancellationToken).ConfigureAwait(false);
-        var closedSet = closed.ToHashSet();
-        return failed.Where(id => !closedSet.Contains(id)).ToArray();
     }
 
     public async Task<IReadOnlyList<Guid>> ListTerminalRunsWithPendingQueuedInteractionsAsync(
@@ -652,11 +787,14 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
     public async Task<IReadOnlyList<RunRecord>> ListLeaseEligibleRunsAsync(DateTimeOffset now, CancellationToken cancellationToken = default)
     {
         var nowUnixMilliseconds = now.ToUnixTimeMilliseconds();
-        var admissionGrace = now.AddSeconds(-RecoveryPolicy.AdmissionGraceSeconds);
         await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        // Terminal and awaiting runs carry no lease, so without the status predicate this
+        // 2-second engine scan loaded every run the scope ever had. Status is plain text and
+        // stays in SQL; the in-memory checks below remain the authority (case, grace window).
         // ponytail: EF Core SQLite cannot translate DateTimeOffset comparisons, so the admission-grace
         // filter runs in memory; a stored unix-ms column would keep it in SQL when the runs table grows.
         var runs = await db.Runs.AsNoTracking()
+            .Where(x => !NeverLeaseEligibleStatuses.Contains(x.Status))
             .Where(x => x.LeaseOwner == null || x.LeaseExpiresUnixMilliseconds == null || x.LeaseExpiresUnixMilliseconds <= nowUnixMilliseconds)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         // Protection + grace come from the shared RecoveryPolicy (plan §4.3 item 5):
@@ -666,6 +804,9 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             .Where(x => RecoveryPolicy.IsAdmissionGraceElapsed(x.CreatedAt, now))
             .OrderBy(x => x.UpdatedAt).ToList();
     }
+
+    private static readonly string[] NeverLeaseEligibleStatuses =
+        ["completed", "failed", "cancelled", .. RecoveryPolicy.AwaitingDecisionStatuses];
 
     /// <summary>
     /// Persists one resolved run configuration as immutable content. Repeating the
@@ -698,52 +839,59 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         var stored = await _contentStore.PutAsync(new ContentWriteRequest(
             run.TenantId, run.WorkspaceId, "run_configuration", "application/json", body), cancellationToken).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var frozen = await db.Runs.Where(x => x.Id == runId && x.FrozenConfigurationReference == null)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.FrozenConfigurationReference, stored.Value)
-                .SetProperty(x => x.FrozenConfigurationHash, stored.Sha256)
-                .SetProperty(x => x.FrozenConfigurationLength, stored.Length)
-                .SetProperty(x => x.FrozenConfigurationSchemaVersion, schemaVersion)
-                .SetProperty(x => x.FrozenConfigurationAt, now)
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-        if (frozen == 1)
+        // The blob is already stored and its reference is stable, so only the transaction is
+        // retried. The compare-and-set on FrozenConfigurationReference makes a retry after an
+        // ambiguous commit fall through to the winner path instead of freezing twice.
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
         {
-            foreach (var binding in bindings
-                .Where(item => !string.IsNullOrWhiteSpace(item.ConfigurationKind))
-                .GroupBy(item => new { Kind = item.ConfigurationKind.Trim().ToLowerInvariant(), item.ConfigurationVersionId }))
+            await using var txDb = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var transaction = await txDb.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var frozen = await txDb.Runs.Where(x => x.Id == runId && x.FrozenConfigurationReference == null)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.FrozenConfigurationReference, stored.Value)
+                    .SetProperty(x => x.FrozenConfigurationHash, stored.Sha256)
+                    .SetProperty(x => x.FrozenConfigurationLength, stored.Length)
+                    .SetProperty(x => x.FrozenConfigurationSchemaVersion, schemaVersion)
+                    .SetProperty(x => x.FrozenConfigurationAt, now)
+                    .SetProperty(x => x.UpdatedAt, now), ct).ConfigureAwait(false);
+            if (frozen == 1)
             {
-                var item = binding.First();
-                var exists = await db.RunConfigurationBindings.AnyAsync(x => x.RunId == runId
-                    && x.ConfigurationKind == binding.Key.Kind
-                    && x.ConfigurationVersionId == item.ConfigurationVersionId, cancellationToken).ConfigureAwait(false);
-                if (exists) continue;
-                db.RunConfigurationBindings.Add(new RunConfigurationBindingRecord
+                foreach (var binding in bindings
+                    .Where(item => !string.IsNullOrWhiteSpace(item.ConfigurationKind))
+                    .GroupBy(item => new { Kind = item.ConfigurationKind.Trim().ToLowerInvariant(), item.ConfigurationVersionId }))
                 {
-                    RunId = runId,
-                    TenantId = run.TenantId,
-                    ConfigurationKind = binding.Key.Kind,
-                    ConfigurationId = item.ConfigurationId,
-                    ConfigurationVersionId = item.ConfigurationVersionId,
-                    ManifestHash = item.ManifestHash ?? string.Empty,
-                    BoundAt = now
-                });
+                    var item = binding.First();
+                    var exists = await txDb.RunConfigurationBindings.AnyAsync(x => x.RunId == runId
+                        && x.ConfigurationKind == binding.Key.Kind
+                        && x.ConfigurationVersionId == item.ConfigurationVersionId, ct).ConfigureAwait(false);
+                    if (exists) continue;
+                    txDb.RunConfigurationBindings.Add(new RunConfigurationBindingRecord
+                    {
+                        RunId = runId,
+                        TenantId = run.TenantId,
+                        ConfigurationKind = binding.Key.Kind,
+                        ConfigurationId = item.ConfigurationId,
+                        ConfigurationVersionId = item.ConfigurationVersionId,
+                        ManifestHash = item.ManifestHash ?? string.Empty,
+                        BoundAt = now
+                    });
+                }
+                await txDb.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return new FrozenRunConfiguration(run.Id.ToString(), schemaVersion, configuration.Content,
+                    stored.Value, stored.Sha256, stored.Length, now, bindings.ToArray());
             }
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new FrozenRunConfiguration(run.Id.ToString(), schemaVersion, configuration.Content,
-                stored.Value, stored.Sha256, stored.Length, now, bindings.ToArray());
-        }
 
-        await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        await using var winnerDb = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var winner = await winnerDb.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, cancellationToken).ConfigureAwait(false)
-            ?? throw new KeyNotFoundException("Run was not found.");
-        if (!string.Equals(winner.FrozenConfigurationHash, requestedHash, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("The run already has a different frozen configuration.");
-        }
-        return await ReadFrozenConfigurationAsync(winner, cancellationToken).ConfigureAwait(false);
+            await transaction.RollbackAsync(ct).ConfigureAwait(false);
+            await using var winnerDb = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var winner = await winnerDb.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, ct).ConfigureAwait(false)
+                ?? throw new KeyNotFoundException("Run was not found.");
+            if (!string.Equals(winner.FrozenConfigurationHash, requestedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException("The run already has a different frozen configuration.");
+            }
+            return await ReadFrozenConfigurationAsync(winner, ct).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<FrozenRunConfiguration?> GetFrozenRunConfigurationAsync(Guid runId, CancellationToken cancellationToken = default)
@@ -797,41 +945,46 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             AppliedThroughEventSequence = appliedThroughEventSequence, CreatedAt = now
         };
 
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var runUpdate = db.Runs.Where(x => x.Id == runId && x.CheckpointRevision == checkpoint.ExpectedRevision);
-        if (expectedRunStatus is not null) runUpdate = runUpdate.Where(x => x.Status == expectedRunStatus);
-        if (checkpoint.RequireCompletionUnclaimed) runUpdate = runUpdate.Where(x => x.CompletedAt == null);
-        if (!string.IsNullOrWhiteSpace(checkpoint.ExpectedLeaseOwner))
-            runUpdate = runUpdate.Where(x => x.LeaseOwner == checkpoint.ExpectedLeaseOwner);
-        if (checkpoint.ExpectedRecoveryCount is not null)
-            runUpdate = runUpdate.Where(x => x.RecoveryCount == checkpoint.ExpectedRecoveryCount.Value);
-        var updated = await runUpdate
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.CurrentCheckpointId, record.Id)
-                .SetProperty(x => x.CheckpointRevision, record.Revision)
-                .SetProperty(x => x.UpdatedAt, now), cancellationToken).ConfigureAwait(false);
-        if (updated == 1)
+        // The content reference and the row id are produced above, outside the transaction, so a
+        // retry reuses the same stored blob and the same identity instead of writing a second one.
+        return await Persistence.SqliteTransientRetry.WriteInTransactionAsync(async ct =>
         {
-            db.RunCheckpoints.Add(record);
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return new RunCheckpoint(record.Id, runId.ToString(), record.Revision, record.Phase, checkpoint.Content,
-                record.ContentReference, record.ContentHash, record.ContentLength, record.AppliedThroughEventSequence, record.IdempotencyKey, record.CreatedAt);
-        }
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var runUpdate = db.Runs.Where(x => x.Id == runId && x.CheckpointRevision == checkpoint.ExpectedRevision);
+            if (expectedRunStatus is not null) runUpdate = runUpdate.Where(x => x.Status == expectedRunStatus);
+            if (checkpoint.RequireCompletionUnclaimed) runUpdate = runUpdate.Where(x => x.CompletedAt == null);
+            if (!string.IsNullOrWhiteSpace(checkpoint.ExpectedLeaseOwner))
+                runUpdate = runUpdate.Where(x => x.LeaseOwner == checkpoint.ExpectedLeaseOwner);
+            if (checkpoint.ExpectedRecoveryCount is not null)
+                runUpdate = runUpdate.Where(x => x.RecoveryCount == checkpoint.ExpectedRecoveryCount.Value);
+            var updated = await runUpdate
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.CurrentCheckpointId, record.Id)
+                    .SetProperty(x => x.CheckpointRevision, record.Revision)
+                    .SetProperty(x => x.UpdatedAt, now), ct).ConfigureAwait(false);
+            if (updated == 1)
+            {
+                db.RunCheckpoints.Add(record);
+                await db.SaveChangesAsync(ct).ConfigureAwait(false);
+                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                return new RunCheckpoint(record.Id, runId.ToString(), record.Revision, record.Phase, checkpoint.Content,
+                    record.ContentReference, record.ContentHash, record.ContentLength, record.AppliedThroughEventSequence, record.IdempotencyKey, record.CreatedAt);
+            }
 
-        await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        await using var conflictDb = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var winner = await conflictDb.RunCheckpoints.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.RunId == runId && x.IdempotencyKey == key, cancellationToken).ConfigureAwait(false);
-        if (winner is not null)
-        {
-            return await ReadMatchingCheckpointAsync(winner, runId, checkpoint, phase, requestedHash, appliedThroughEventSequence, cancellationToken).ConfigureAwait(false);
-        }
-        var actualRevision = await conflictDb.Runs.AsNoTracking().Where(x => x.Id == runId)
-            .Select(x => (long?)x.CheckpointRevision).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (actualRevision is null) throw new KeyNotFoundException("Run was not found.");
-        throw new RunCheckpointConflictException(runId.ToString(), checkpoint.ExpectedRevision, actualRevision.Value);
+            await transaction.RollbackAsync(ct).ConfigureAwait(false);
+            await using var conflictDb = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var winner = await conflictDb.RunCheckpoints.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.RunId == runId && x.IdempotencyKey == key, ct).ConfigureAwait(false);
+            if (winner is not null)
+            {
+                return await ReadMatchingCheckpointAsync(winner, runId, checkpoint, phase, requestedHash, appliedThroughEventSequence, ct).ConfigureAwait(false);
+            }
+            var actualRevision = await conflictDb.Runs.AsNoTracking().Where(x => x.Id == runId)
+                .Select(x => (long?)x.CheckpointRevision).SingleOrDefaultAsync(ct).ConfigureAwait(false);
+            if (actualRevision is null) throw new KeyNotFoundException("Run was not found.");
+            throw new RunCheckpointConflictException(runId.ToString(), checkpoint.ExpectedRevision, actualRevision.Value);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RunCheckpoint?> GetCurrentRunCheckpointAsync(Guid runId, CancellationToken cancellationToken = default)
@@ -991,16 +1144,22 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         var deltaText = string.IsNullOrEmpty(item.Delta) ? null : item.Delta;
         var usageJson = string.IsNullOrWhiteSpace(item.UsageJson) ? null : item.UsageJson;
 
-        await using var metadataDb = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var run = await metadataDb.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, cancellationToken).ConfigureAwait(false)
-            ?? throw new KeyNotFoundException("Run was not found.");
-        if (key is not null)
+        Guid tenantId;
+        Guid workspaceId;
+        await using (var metadataDb = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
         {
-            var existing = await metadataDb.RunStream.AsNoTracking().SingleOrDefaultAsync(x => x.RunId == runId && x.IdempotencyKey == key, cancellationToken).ConfigureAwait(false);
-            if (existing is not null)
+            var run = await metadataDb.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, cancellationToken).ConfigureAwait(false)
+                ?? throw new KeyNotFoundException("Run was not found.");
+            if (key is not null)
             {
-                return await ReadRunStreamChunkAsync(existing, cancellationToken).ConfigureAwait(false);
+                var existing = await metadataDb.RunStream.AsNoTracking().SingleOrDefaultAsync(x => x.RunId == runId && x.IdempotencyKey == key, cancellationToken).ConfigureAwait(false);
+                if (existing is not null)
+                {
+                    return await ReadRunStreamChunkAsync(existing, cancellationToken).ConfigureAwait(false);
+                }
             }
+            tenantId = run.TenantId;
+            workspaceId = run.WorkspaceId;
         }
 
         ContentReference? delta = null;
@@ -1008,14 +1167,14 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         {
             await using var deltaBody = new MemoryStream(Encoding.UTF8.GetBytes(deltaText), writable: false);
             delta = await _contentStore.PutAsync(new ContentWriteRequest(
-                run.TenantId, run.WorkspaceId, "run_stream_delta", "text/plain; charset=utf-8", deltaBody), cancellationToken).ConfigureAwait(false);
+                tenantId, workspaceId, "run_stream_delta", "text/plain; charset=utf-8", deltaBody), cancellationToken).ConfigureAwait(false);
         }
         ContentReference? usage = null;
         if (usageJson is not null)
         {
             await using var usageBody = new MemoryStream(Encoding.UTF8.GetBytes(usageJson), writable: false);
             usage = await _contentStore.PutAsync(new ContentWriteRequest(
-                run.TenantId, run.WorkspaceId, "run_stream_usage", "application/json", usageBody), cancellationToken).ConfigureAwait(false);
+                tenantId, workspaceId, "run_stream_usage", "application/json", usageBody), cancellationToken).ConfigureAwait(false);
         }
 
         for (var attempt = 1; ; attempt++)
@@ -1041,7 +1200,7 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                 var now = DateTimeOffset.UtcNow;
                 var record = new RunStreamRecord
                 {
-                    Id = Guid.NewGuid(), TenantId = run.TenantId, WorkspaceId = run.WorkspaceId, RunId = runId,
+                    Id = Guid.NewGuid(), TenantId = tenantId, WorkspaceId = workspaceId, RunId = runId,
                     TurnId = item.TurnId, MessageId = item.MessageId, Sequence = cursor.NextSequence + 1,
                     Kind = kind, IdempotencyKey = key,
                     DeltaReference = delta?.Value, DeltaHash = delta?.Sha256, DeltaLength = delta?.Length,
@@ -1051,13 +1210,13 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                 };
                 cursor.NextSequence = record.Sequence;
                 cursor.UpdatedAt = now;
-                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
                 db.RunStream.Add(record);
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                return new DurableRunStreamChunk(runId.ToString(), record.TurnId, record.MessageId, record.Sequence, record.Kind,
+                var chunk = new DurableRunStreamChunk(runId.ToString(), record.TurnId, record.MessageId, record.Sequence, record.Kind,
                     deltaText, usageJson, record.FinishReason, record.ErrorCategory, record.SafeErrorMessage, record.CreatedAt);
+                NotifyRunStreamListeners(runId, chunk);
+                return chunk;
             }
             catch (DbUpdateConcurrencyException) when (attempt < StreamAppendMaxAttempts)
             {
@@ -1077,18 +1236,23 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
     public async Task<IReadOnlyList<DurableRunStreamChunk>> ReplayRunStreamAsync(Guid runId, Guid? turnId, long afterSequence, CancellationToken cancellationToken = default)
     {
         if (afterSequence < 0) throw new ArgumentOutOfRangeException(nameof(afterSequence));
-        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
-        var run = await db.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, cancellationToken).ConfigureAwait(false);
-        if (run is null) throw new KeyNotFoundException("Run was not found.");
-        var query = db.RunStream.AsNoTracking().Where(x => x.RunId == runId && x.Sequence > afterSequence);
-        if (turnId is { } selectedTurn) query = query.Where(x => x.TurnId == selectedTurn);
-        var records = await query.OrderBy(x => x.Sequence).ToListAsync(cancellationToken).ConfigureAwait(false);
+        var records = await SqliteTransientRetry.ReadAsync(token => ReplayRunStreamRowsAsync(runId, turnId, afterSequence, token), cancellationToken).ConfigureAwait(false);
         var chunks = new List<DurableRunStreamChunk>(records.Count);
         foreach (var record in records)
         {
             chunks.Add(await ReadRunStreamChunkAsync(record, cancellationToken).ConfigureAwait(false));
         }
         return chunks;
+    }
+
+    private async Task<List<RunStreamRecord>> ReplayRunStreamRowsAsync(Guid runId, Guid? turnId, long afterSequence, CancellationToken cancellationToken)
+    {
+        await using var db = await _dbFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        var run = await db.Runs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == runId, cancellationToken).ConfigureAwait(false);
+        if (run is null) throw new KeyNotFoundException("Run was not found.");
+        var query = db.RunStream.AsNoTracking().Where(x => x.RunId == runId && x.Sequence > afterSequence);
+        if (turnId is { } selectedTurn) query = query.Where(x => x.TurnId == selectedTurn);
+        return await query.OrderBy(x => x.Sequence).ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ToolExecutionRecord> StartToolExecutionAsync(ToolExecutionStart start, CancellationToken cancellationToken = default)
@@ -1176,8 +1340,24 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         // line (measured 3,247 trips / ~55 s mounting one real project scope, which the first page
         // load waits behind). The set keeps the original global event_id test exactly: an event
         // already indexed under a different run stays a skip, not a duplicate-key insert.
-        var known = (await db.EventIndex.AsNoTracking().Select(x => x.EventId)
-            .ToListAsync(cancellationToken).ConfigureAwait(false)).ToHashSet();
+        //
+        // The sequence set is the other half of the same hazard. AppendEventAsync fsyncs the
+        // journal line before it opens the index transaction, so a SQLITE_BUSY at commit leaves
+        // the line behind with no row and no advance of the run's counter. The next append reuses
+        // that sequence under a new event_id, and an event_id-only test then re-indexes the orphan
+        // into UNIQUE(run_id, sequence) — which fails the whole scope mount, so one transient lock
+        // turns into a project the user cannot open. The indexed row is authoritative: the run's
+        // counter advanced for it.
+        var indexed = await db.EventIndex.AsNoTracking()
+            .Select(x => new { x.EventId, x.RunId, x.Sequence })
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+        var known = indexed.Select(x => x.EventId).ToHashSet();
+        var indexedSequences = indexed.Select(x => (x.RunId, x.Sequence)).ToHashSet();
+        // A line can reach the journal while its index row and the run's sequence counter do
+        // not (the host stopped between the two writes). Re-indexing the line without moving the
+        // counter left the run one append away from a duplicate (run_id, sequence) key, and left
+        // the session follow, which reads each run's counter, blind to the row.
+        var recoveredHeads = new Dictionary<Guid, long>();
         foreach (var run in runs)
         {
             var path = _paths.EventLog(run.Id);
@@ -1197,9 +1377,15 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
                 {
                     var record = JsonSerializer.Deserialize<EventFileRecord>(bytes.AsSpan(offset, newline - offset), JsonOptions)
                         ?? throw new JsonException("Event record was empty.");
-                    if (known.Add(record.EventId))
+                    var isNewEvent = known.Add(record.EventId);
+                    var isNewSequence = indexedSequences.Add((record.RunId, record.Sequence));
+                    if (isNewEvent && !isNewSequence)
+                        _diagnostics.Add($"Ignoring orphaned JSONL record for run {record.RunId} at byte {offset}: sequence {record.Sequence} is already indexed under another event.");
+                    if (isNewEvent && isNewSequence)
                     {
                         db.EventIndex.Add(new EventIndexRecord { EventId = record.EventId, TenantId = run.TenantId, WorkspaceId = run.WorkspaceId, RunId = record.RunId, SessionId = record.SessionId, ProjectId = record.ProjectId, EventType = record.EventType, Severity = record.Severity, Sequence = record.Sequence, TaskId = record.TaskId, ApprovalId = record.ApprovalId, ToolId = record.ToolId, Summary = record.Summary, SchemaVersion = record.Version, PayloadHash = Convert.ToHexString(SHA256.HashData(bytes.AsSpan(offset, newline - offset))).ToLowerInvariant(), RelativeFilePath = Path.Combine("events", run.Id + ".events.jsonl"), ByteOffset = offset, ByteLength = length, Timestamp = record.Timestamp });
+                        if (record.RunId == run.Id && record.Sequence > Math.Max(run.LastEventSequence, recoveredHeads.GetValueOrDefault(run.Id)))
+                            recoveredHeads[run.Id] = record.Sequence;
                     }
                 }
                 catch (JsonException)
@@ -1210,6 +1396,11 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             }
         }
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var (runId, head) in recoveredHeads)
+        {
+            await db.Runs.Where(x => x.Id == runId && x.LastEventSequence < head)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.LastEventSequence, head), cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public async Task MigrateAsync(CancellationToken cancellationToken = default)
@@ -1241,8 +1432,23 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             var type = property.ClrType == typeof(long) || property.ClrType == typeof(long?)
                 ? "INTEGER NULL"
                 : "TEXT NULL";
-            await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"runs\" ADD COLUMN \"{column}\" {type}", cancellationToken).ConfigureAwait(false);
+#pragma warning disable EF1002 // column/type are model-metadata or literal SQL identifiers
+            await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"runs\" ADD COLUMN \"{EnsureSqliteIdentifier(column)}\" {type}", cancellationToken).ConfigureAwait(false);
+#pragma warning restore EF1002
         }
+    }
+
+    // SQLite identifiers cannot be bound parameters, so ADD COLUMN interpolates them.
+    // Names come from EF model metadata or a hard-coded allow-list; this check is the
+    // tripwire that keeps an unexpected character out of the interpolated DDL.
+    private static string EnsureSqliteIdentifier(string? name)
+    {
+        if (string.IsNullOrEmpty(name)
+            || name.Any(static c => !(char.IsLetterOrDigit(c) || c == '_')))
+        {
+            throw new InvalidOperationException($"Unsafe SQLite identifier: {name}");
+        }
+        return name;
     }
 
     // SQLite migrations are intentionally additive for local databases that may
@@ -1268,15 +1474,21 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
             ["error_category"] = "TEXT NULL",
             ["safe_error_message"] = "TEXT NULL",
             ["workspace_snapshot_id"] = "TEXT NULL",
-            ["workspace_snapshot_hash"] = "TEXT NULL"
+            ["workspace_snapshot_hash"] = "TEXT NULL",
+            ["outcome"] = "TEXT NULL",
+            ["retryable"] = "INTEGER NULL",
+            ["policy_ref"] = "TEXT NULL",
+            ["agent_guidance"] = "TEXT NULL"
         };
 
         foreach (var (column, definition) in required)
         {
             if (existing.Contains(column)) continue;
+#pragma warning disable EF1002 // column is a hard-coded allow-list identifier, definition a literal
             await db.Database.ExecuteSqlRawAsync(
-                $"ALTER TABLE \"tool_executions\" ADD COLUMN \"{column}\" {definition}",
+                $"ALTER TABLE \"tool_executions\" ADD COLUMN \"{EnsureSqliteIdentifier(column)}\" {definition}",
                 cancellationToken).ConfigureAwait(false);
+#pragma warning restore EF1002
         }
     }
 
@@ -1319,7 +1531,7 @@ public sealed class StorageLifecycleService : IStorageMigrationParticipant
         if (File.Exists(path))
         {
             await using var s = File.OpenRead(path);
-            snapshot = JsonSerializer.DeserializeAsync<TaskSnapshotFile>(s, JsonOptions, cancellationToken).ConfigureAwait(false).GetAwaiter().GetResult() ?? new TaskSnapshotFile { RunId = runId };
+            snapshot = await JsonSerializer.DeserializeAsync<TaskSnapshotFile>(s, JsonOptions, cancellationToken).ConfigureAwait(false) ?? new TaskSnapshotFile { RunId = runId };
         }
         else
         {

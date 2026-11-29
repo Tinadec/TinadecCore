@@ -7,7 +7,7 @@ using TinadecCore.Persistence;
 namespace TinadecCore.Skills;
 
 /// <summary>
-/// Skills module registrar. Registers skill provider using MAF AgentSkillsProvider.
+/// Registers the skill catalog and provider.
 /// </summary>
 public sealed class SkillsModuleRegistrar : IModuleRegistrar
 {
@@ -21,6 +21,7 @@ public sealed class SkillsModuleRegistrar : IModuleRegistrar
         builder.Services.AddSingleton<IToolSkillResourceService>(sp => sp.GetRequiredService<ToolSkillResourceService>());
         builder.Services.AddSingleton<IToolSkillCatalog>(sp => sp.GetRequiredService<ToolSkillResourceService>());
         builder.Services.AddSingleton<ISkillProvider, SkillProvider>();
+        builder.Services.AddSingleton<IExternalCliDiscoveryService, ExternalCliDiscoveryService>();
         builder.Services.AddSingleton<IMarketCatalogService, MarketCatalogService>();
         builder.Services.AddSingleton<IMarketInstallService, MarketInstallService>();
         builder.RegisterModule(new ModuleDescriptor
@@ -33,14 +34,14 @@ public sealed class SkillsModuleRegistrar : IModuleRegistrar
             // and named for itself: a market entry becomes one approved config write.
             Capabilities = ["file_skills", "class_skills", "inline_skills", "skill_md", "sep_2640", "market_installs", "mcp_acp_integrations", "market_catalog"],
             Language = "C#",
-            MafPrimitives = ["skills"],
+            HarnessPrimitives = ["skills"],
             RegistrationStatus = ModuleRegistrationStatus.NotConfigured
         });
     }
 }
 
 /// <summary>
-/// Skeleton skill provider. Uses MAF AgentSkillsProvider, file/class/inline skills, SKILL.md.
+/// Projects enabled skills from the catalog.
 /// Script execution delegates to TinadecTools; all writes go through Core approval.
 /// </summary>
 internal sealed class SkillProvider(IToolSkillResourceService resources) : ISkillProvider

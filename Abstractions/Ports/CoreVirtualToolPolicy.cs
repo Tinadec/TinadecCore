@@ -41,8 +41,47 @@ public static class CoreVirtualToolPolicy
     /// engine, which stores the plan on the task node and emits plan.updated for the UI.
     /// </summary>
     public const string PlanUpdateToolId = "plan_update";
+    public const string PlanReadToolId = "plan_read";
     public const string SpecProposeToolId = "spec_propose";
     public static bool IsSpecPropose(string? toolId) => string.Equals(toolId, SpecProposeToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The five orthogonal Team orchestration primitives (#33): spawn persistent/ephemeral teammates,
+    /// message on the low-latency run board, wait for settlement or replies, maintain the shared plan,
+    /// and inspect/integrate isolated Git worktrees via <see cref="IWorktreeIntegratorService"/>.
+    /// </summary>
+    public const string TeamSpawnToolId = "team_spawn";
+    public const string TeamMessageToolId = "team_message";
+    public const string TeamWaitToolId = "team_wait";
+    public const string TeamPlanToolId = "team_plan";
+    public const string TeamIntegrateToolId = "team_integrate";
+
+    public static readonly IReadOnlyList<string> TeamToolIds =
+    [
+        TeamSpawnToolId,
+        TeamMessageToolId,
+        TeamWaitToolId,
+        TeamPlanToolId,
+        TeamIntegrateToolId,
+    ];
+
+    public static bool IsTeamTool(string? toolId) =>
+        toolId is not null && TeamToolIds.Contains(toolId, StringComparer.OrdinalIgnoreCase);
+
+    public static bool IsTeamSpawn(string? toolId) =>
+        string.Equals(toolId, TeamSpawnToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTeamMessage(string? toolId) =>
+        string.Equals(toolId, TeamMessageToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTeamWait(string? toolId) =>
+        string.Equals(toolId, TeamWaitToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTeamPlan(string? toolId) =>
+        string.Equals(toolId, TeamPlanToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTeamIntegrate(string? toolId) =>
+        string.Equals(toolId, TeamIntegrateToolId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Host-owned causal trace for the submitted symptom. Only a mode with the
@@ -75,6 +114,53 @@ public static class CoreVirtualToolPolicy
     public const string ReadAttachmentToolId = "read_attachment";
 
     /// <summary>
+    /// Loads a skill body by name from the run's frozen skill catalog. The index names each skill and
+    /// its description only; this tool is the progressive-disclosure half, and it also works for
+    /// built-in skills that have no readable file on disk.
+    /// </summary>
+    public const string LoadSkillToolId = "load_skill";
+    public static bool IsLoadSkill(string? toolId) => string.Equals(toolId, LoadSkillToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The workbench-configuration group: inspect the live agent/mode/skill/MCP/market
+    /// configuration, then apply a governed change to it. They run inside Core (no child
+    /// process), the read-only inspection needs no approval, and every write is
+    /// high-risk and approval-gated. The ids are the model-facing contract; removing or
+    /// renaming one is a breaking change for the seed pack's tool scopes.
+    /// </summary>
+    public const string TinadecInspectToolId = "tinadec_inspect";
+    public const string TinadecAgentApplyToolId = "tinadec_agent_apply";
+    public const string TinadecModeApplyToolId = "tinadec_mode_apply";
+    public const string TinadecModePublishToolId = "tinadec_mode_publish";
+    public const string TinadecSkillApplyToolId = "tinadec_skill_apply";
+    public const string TinadecMcpApplyToolId = "tinadec_mcp_apply";
+    public const string TinadecPromptApplyToolId = "tinadec_prompt_apply";
+    public const string TinadecModelProfileApplyToolId = "tinadec_model_profile_apply";
+    public const string TinadecContextMemoryApplyToolId = "tinadec_context_memory_apply";
+    public const string TinadecUpdateUiPreferencesToolId = "tinadec_update_ui_preferences";
+
+    public static bool IsTinadecContextMemoryApply(string? toolId) =>
+        string.Equals(toolId, TinadecContextMemoryApplyToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsTinadecUpdateUiPreferences(string? toolId) =>
+        string.Equals(toolId, TinadecUpdateUiPreferencesToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static readonly IReadOnlyList<string> TinadecConfigToolIds =
+    [
+        TinadecInspectToolId, TinadecAgentApplyToolId, TinadecModeApplyToolId,
+        TinadecModePublishToolId, TinadecSkillApplyToolId, TinadecMcpApplyToolId,
+        TinadecPromptApplyToolId, TinadecModelProfileApplyToolId, TinadecContextMemoryApplyToolId,
+        TinadecUpdateUiPreferencesToolId,
+    ];
+
+    public static bool IsTinadecConfig(string? toolId) =>
+        toolId is not null && TinadecConfigToolIds.Contains(toolId, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Read-only inspection: the one tool in the group that never needs approval.</summary>
+    public static bool IsTinadecInspect(string? toolId) =>
+        string.Equals(toolId, TinadecInspectToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// A nullable project id cannot travel on the wire, so a projectless call
     /// carries <see cref="Guid.Empty"/> as its project sentinel.
     /// </summary>
@@ -91,6 +177,9 @@ public static class CoreVirtualToolPolicy
 
     public static bool IsPlanUpdate(string? toolId) =>
         string.Equals(toolId, PlanUpdateToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsPlanRead(string? toolId) =>
+        string.Equals(toolId, PlanReadToolId, StringComparison.OrdinalIgnoreCase);
 
     public static bool IsReadAttachment(string? toolId) =>
         string.Equals(toolId, ReadAttachmentToolId, StringComparison.OrdinalIgnoreCase);
@@ -152,6 +241,16 @@ public static class CoreVirtualToolPolicy
         string.Equals(toolId, RecallEvidenceToolId, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Searches the immutable conversation message ledger + session summaries with selectable
+    /// fidelity (<c>summary_only</c>, <c>balanced</c>, <c>verbatim_first</c>). Read-only and
+    /// needs no approval.
+    /// </summary>
+    public const string RecallHistoryToolId = "recall_conversation_history";
+
+    public static bool IsRecallHistory(string? toolId) =>
+        string.Equals(toolId, RecallHistoryToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// The environment steward's tools (todo E1): see the workspace's environments and who holds them,
     /// take one for the calling run, give it back. Core state only — a lease in the ledger — so like the
     /// organization tools they need no approval; what the run then does inside the environment is
@@ -166,8 +265,103 @@ public static class CoreVirtualToolPolicy
     public static bool IsEnvironment(string? toolId) =>
         toolId is not null && EnvironmentToolIds.Contains(toolId, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The exploration graph's tools (B1): read what has been recorded, record a node, link two nodes,
+    /// ask how much of the declared asset inventory is covered, and fold material into a digest whose
+    /// source is archived verbatim. Core state only; each tool's feature is validated at pack admission.
+    /// </summary>
+    public const string ExplorationViewToolId = "exploration_view";
+    public const string ExplorationRecordToolId = "exploration_record";
+    public const string ExplorationLinkToolId = "exploration_link";
+    public const string ExplorationCoverageToolId = "exploration_coverage";
+    public const string ExplorationDigestToolId = "exploration_digest";
+
+    public static readonly IReadOnlyList<string> ExplorationToolIds =
+    [
+        ExplorationViewToolId, ExplorationRecordToolId, ExplorationLinkToolId, ExplorationCoverageToolId, ExplorationDigestToolId,
+    ];
+
+    public static bool IsExploration(string? toolId) =>
+        toolId is not null && ExplorationToolIds.Contains(toolId, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The run's shared plan ledger (B2): read every intent with its owner and state, then claim,
+    /// complete or block the one this worker owns. Core state only; the <c>plan_ledger</c> feature
+    /// has to be declared by the mode, and the ledger itself enforces claim ownership.
+    /// </summary>
+    public const string PlanLedgerReadToolId = "plan_ledger_read";
+    public const string PlanLedgerUpdateToolId = "plan_ledger_update";
+
+    public static readonly IReadOnlyList<string> PlanLedgerToolIds = [PlanLedgerReadToolId, PlanLedgerUpdateToolId];
+
+    public static bool IsPlanLedger(string? toolId) =>
+        toolId is not null && PlanLedgerToolIds.Contains(toolId, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Searches one run's trace across the workers that produced it (B4): durable events, tool
+    /// executions with their redacted previews, and the evidence archive. Read-only and run-scoped;
+    /// the <c>cross_worker_trace</c> feature is declared by the mode and checked before serving.
+    /// </summary>
+    public const string TraceSearchToolId = "trace_search";
+
+    public static bool IsTraceSearch(string? toolId) =>
+        string.Equals(toolId, TraceSearchToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// One run's dossier (B9): what the run was told, what its plan claimed, what its workers closed,
+    /// what the investigation recorded, and what is still open — assembled from records the run
+    /// already left behind. Read-only and run-scoped; the <c>run_dossier</c> feature is declared by
+    /// the mode and checked before serving.
+    ///
+    /// Why it exists: the run's own records are spread across four surfaces (lifecycle, replay journal,
+    /// plan ledger, exploration graph), and a worker told to "summarize where this got to" had to
+    /// reconstruct that from conversation memory. One bounded read replaces an unbounded search.
+    /// </summary>
+    public const string RunDossierToolId = "run_dossier";
+
+    /// <summary>
+    /// Hard ceiling on rows per dossier section. It lives here, next to the id, because two modules
+    /// enforce it: the service clamps its own read with it, and the tool layer refuses to pass a larger
+    /// <c>limit</c> through. A model narrows this read; it can never widen it.
+    /// </summary>
+    public const int RunDossierSectionLimit = 50;
+
+    public static bool IsRunDossier(string? toolId) =>
+        string.Equals(toolId, RunDossierToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsPlanLedgerRead(string? toolId) =>
+        string.Equals(toolId, PlanLedgerReadToolId, StringComparison.OrdinalIgnoreCase);
+
     public static bool IsGraphView(string? toolId) =>
         string.Equals(toolId, GraphViewToolId, StringComparison.OrdinalIgnoreCase);
+
+    public static readonly IReadOnlyList<string> AllToolIds =
+    [
+        CreateWorkspaceToolId,
+        TaskDispatchToolId,
+        TaskWaitToolId,
+        PlanUpdateToolId,
+        PlanReadToolId,
+        SpecProposeToolId,
+        CorrectionTraceToolId,
+        ReadAttachmentToolId,
+        .. TeamToolIds,
+        .. TinaChatToolIds,
+        .. OrganizationToolIds,
+        GraphViewToolId,
+        RecallEvidenceToolId,
+        RecallHistoryToolId,
+        .. EnvironmentToolIds,
+        .. ExplorationToolIds,
+        .. PlanLedgerToolIds,
+        TraceSearchToolId,
+        RunDossierToolId,
+        LoadSkillToolId,
+        .. TinadecConfigToolIds,
+    ];
+
+    public static readonly IReadOnlySet<string> CoreVirtualSet =
+        new HashSet<string>(AllToolIds, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// True for ANY Core-owned virtual tool. These are executed by Core itself and are
@@ -176,9 +370,7 @@ public static class CoreVirtualToolPolicy
     /// legitimately declared virtual tool is dropped as "the process does not offer it".
     /// </summary>
     public static bool IsCoreVirtual(string? toolId) =>
-        IsCreateWorkspace(toolId) || IsTaskDispatch(toolId) || IsTaskWait(toolId) || IsPlanUpdate(toolId) || IsSpecPropose(toolId)
-        || IsCorrectionTrace(toolId) || IsReadAttachment(toolId)
-        || IsTinaChat(toolId) || IsOrganization(toolId) || IsGraphView(toolId) || IsRecallEvidence(toolId) || IsEnvironment(toolId);
+        toolId is not null && CoreVirtualSet.Contains(toolId);
 
     /// <summary>
     /// True when a call-time gate may demand that the tool appear in the TinadecTools child-process

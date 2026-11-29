@@ -10,6 +10,10 @@ public interface IFormalModeResolver
     Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, CancellationToken cancellationToken = default) =>
         Task.FromResult<FormalModeRoster?>(null);
 
+    /// <summary>Same baseline resolved with a frozen interface locale for prompt overlays.</summary>
+    Task<FormalModeRoster?> ResolveSpaceBaseAsync(Guid sessionId, string? interfaceLocale, CancellationToken cancellationToken = default) =>
+        ResolveSpaceBaseAsync(sessionId, cancellationToken);
+
     /// <summary>
     /// Returns the union of effective tools (agent ∩ mode) for the session's mode_version, or null if no formal mode.
     /// Contains "*" if wildcard, empty set if no effective tools (publish warned EMPTY_EFFECTIVE_TOOLS).
@@ -43,6 +47,14 @@ public interface IFormalModeResolver
         Guid modeVersionId,
         CancellationToken cancellationToken = default) =>
         Task.FromResult<FormalModeRoster?>(null);
+
+    /// <summary>Resolves the candidate roster with a frozen interface locale for prompt overlays.</summary>
+    Task<FormalModeRoster?> ResolveRosterForModeAsync(
+        Guid sessionId,
+        Guid modeVersionId,
+        string? interfaceLocale,
+        CancellationToken cancellationToken = default) =>
+        ResolveRosterForModeAsync(sessionId, modeVersionId, cancellationToken);
 }
 
 /// <summary>
@@ -59,6 +71,23 @@ public sealed record FormalModeRoster(
     string RuntimeProfileId)
 {
     public Guid AgentModeId { get; init; }
+    public string? ModeSlug { get; init; }
+    public string? ModeDisplayName { get; init; }
+
+    /// <summary>
+    /// Optional explicit orchestration tier (<c>solo_dispatch | free_form | self_dispatch | deterministic</c>)
+    /// declared on the published mode. Null means derive from graph topology and conversation tools.
+    /// </summary>
+    public string? OrchestrationTier { get; init; }
+
+    /// <summary>
+    /// Optional preset run switches (<c>plan_first</c>, <c>spec_enabled</c>, <c>multi_agent</c>,
+    /// <c>bulletin_board</c>, <c>worktree</c>, plus optional <c>context_strategy</c> / <c>context_advanced</c>)
+    /// frozen with the mode version.
+    /// </summary>
+    public SpaceRunOptions? DefaultOptions { get; init; }
+    public bool IsLegacyCanvasContextOnly { get; init; }
+    public bool IsPackManaged { get; init; }
 
     // DmaEA graph orchestration: the declared communication topology, conversation
     // resolution and spawnable-template declarations resolved from the frozen mode
@@ -78,10 +107,17 @@ public sealed record FormalModeRoster(
     public IReadOnlyList<DeclaredSpawnableTemplate> SpawnableTemplates { get; init; } = [];
 
     /// <summary>
+    /// Team-level collaboration instructions frozen in the mode version snapshot.
+    /// The resolver appends them to the conversation identity's system prompt; they
+    /// are audit-visible here so tests and projections can assert what ran.
+    /// </summary>
+    public string? ModeInstructions { get; init; }
+
+    /// <summary>
     /// Host-owned workflow selected by the published mode. Null means ordinary
     /// mode behavior; old mode versions remain byte-compatible.
     /// </summary>
-    public CorrectionRuntimePolicyDto? RuntimePolicy { get; init; }
+    public ModeRuntimePolicyDto? RuntimePolicy { get; init; }
 }
 
 /// <summary>One declared communication edge of a mode graph (dispatch direction).</summary>
@@ -97,7 +133,14 @@ public sealed record DeclaredGraphEdge(string EdgeKey, string SourceNodeKey, str
 }
 
 /// <summary>One declared node of a mode graph, projected with its resolved agent slug.</summary>
-public sealed record DeclaredGraphNode(string NodeKey, string AgentSlug, string Layer);
+public sealed record DeclaredGraphNode(string NodeKey, string AgentSlug, string Layer)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? AllowedDispatchTargets { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? AgentTypes { get; init; }
+}
 
 /// <summary>
 /// A spawnable worker template resolved from a relationship file's <c>agent_types</c>

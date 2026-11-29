@@ -23,6 +23,8 @@ internal sealed class AgentModelResolver : IAgentModelResolver
     private readonly ISecretStore _secrets;
     private readonly ITenantContextAccessor _tenant;
     private readonly ISessionLocator _sessions;
+    private readonly ModelHealthRegistry _health;
+    private readonly IModelProfileCatalogService? _catalog;
 
     public AgentModelResolver(
         IDbContextFactory<AgentConfigurationDbContext> agents,
@@ -34,7 +36,9 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         IContentStore content,
         ISecretStore secrets,
         ITenantContextAccessor tenant,
-        ISessionLocator sessions)
+        ISessionLocator sessions,
+        ModelHealthRegistry health,
+        IModelProfileCatalogService? catalog = null)
     {
         _agents = agents;
         _globalConfiguration = globalConfiguration;
@@ -46,6 +50,8 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         _secrets = secrets;
         _tenant = tenant;
         _sessions = sessions;
+        _health = health;
+        _catalog = catalog;
     }
 
     public Task<ModelResolutionPreviewDto> PreviewAsync(ModelResolutionPreviewRequestDto request, CancellationToken cancellationToken = default) =>
@@ -69,15 +75,22 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 Merge(batch.ModeVersions, global.ModeVersions),
                 Merge(batch.Definitions, global.Definitions));
         }
-        var previews = new List<ModelResolutionPreviewDto>(requests.Count);
-        foreach (var request in requests)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try { previews.Add(await PreviewCoreAsync(request, batch, cancellationToken).ConfigureAwait(false)); }
-            catch (Exception error) when (error is ArgumentException or InvalidDataException or KeyNotFoundException)
-            { previews.Add(ModelPreviewFailure.Unavailable(error.Message)); }
+            var previews = new List<ModelResolutionPreviewDto>(requests.Count);
+            foreach (var request in requests)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try { previews.Add(await PreviewCoreAsync(request, batch, cancellationToken).ConfigureAwait(false)); }
+                catch (Exception error) when (error is ArgumentException or InvalidDataException or KeyNotFoundException)
+                { previews.Add(ModelPreviewFailure.Unavailable(error.Message)); }
+            }
+            return previews;
         }
-        return previews;
+        finally
+        {
+            batch.Dispose();
+        }
     }
 
     // This cache lives only for one read. It never survives a scope switch,
@@ -86,10 +99,104 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         IReadOnlyDictionary<Guid, AgentRuntimeBindingRecord> Bindings,
         IReadOnlyDictionary<Guid, AgentVersionRecord> AgentVersions,
         IReadOnlyDictionary<Guid, ModeVersionRecord> ModeVersions,
-        IReadOnlyDictionary<Guid, AgentDefinitionRecord> Definitions)
+        IReadOnlyDictionary<Guid, AgentDefinitionRecord> Definitions) : IDisposable
     {
-        public Dictionary<string, Task<FrozenModelPlan>> Plans { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, Task<IReadOnlyList<ChatResolution>>> Resolutions { get; } = new(StringComparer.Ordinal);
+        public Dictionary<PlanCacheKey, Task<FrozenModelPlan>> Plans { get; } = new();
+        public Dictionary<ResolutionCacheKey, Task<IReadOnlyList<ChatResolution>>> Resolutions { get; } = new();
+
+        internal readonly record struct PlanCacheKey(
+            string Kind,
+            string? RoutePurpose,
+            Guid? ProviderInstanceId,
+            string? Model,
+            string SpecialtiesKey,
+            string? PreferredTier,
+            string? MaxCostTier,
+            string Source,
+            bool HasParent)
+        {
+            public static PlanCacheKey Create(ModelStrategyDto strategy, string source, bool hasParent) => new(
+                strategy.Kind,
+                strategy.RoutePurpose,
+                strategy.ProviderInstanceId,
+                strategy.Model,
+                strategy.RequiredSpecialties is { Count: > 0 } specs ? string.Join('\0', specs) : string.Empty,
+                strategy.PreferredTier,
+                strategy.MaxCostTier,
+                source,
+                hasParent);
+        }
+
+        internal readonly struct ResolutionCacheKey(FrozenModelPlan plan, Guid? parentInstanceId) : IEquatable<ResolutionCacheKey>
+        {
+            public FrozenModelPlan Plan { get; } = plan;
+            public Guid? ParentInstanceId { get; } = parentInstanceId;
+
+            public bool Equals(ResolutionCacheKey other) =>
+                ReferenceEquals(Plan, other.Plan) && ParentInstanceId == other.ParentInstanceId;
+
+            public override bool Equals(object? obj) => obj is ResolutionCacheKey other && Equals(other);
+
+            public override int GetHashCode() =>
+                HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Plan), ParentInstanceId);
+        }
+        public Dictionary<Guid, IReadOnlyDictionary<string, ModelStrategyDto?>> ParsedModeNodeStrategies { get; } = new();
+        public Dictionary<Guid, ModelStrategyDto> ParsedAgentStrategies { get; } = new();
+        public Task<ModelCatalogSnapshot>? ModelsTask { get; set; }
+        public Dictionary<Guid, JsonDocument?> ProviderDocuments { get; } = new();
+        public Dictionary<string, string?> Secrets { get; } = new(StringComparer.Ordinal);
+        public Task<SanitizedModelCatalogDto>? SanitizedCatalogTask { get; set; }
+        public Dictionary<Guid, ModelProviderRecord> ExtraProviders { get; } = new();
+        public Dictionary<Guid, ModelProviderVersionRecord> ExtraProviderVersions { get; } = new();
+
+        public void Dispose()
+        {
+            foreach (var doc in ProviderDocuments.Values) doc?.Dispose();
+            ProviderDocuments.Clear();
+        }
+    }
+
+    private sealed record ModelCatalogSnapshot(
+        Dictionary<string, ModelRouteRecord> RoutesByPurpose,
+        Dictionary<Guid, ModelRouteVersionRecord> RouteVersionsById,
+        ILookup<Guid, ModelRouteCandidateRecord> RouteCandidatesByVersionId,
+        Dictionary<Guid, ModelProviderRecord> ProvidersById,
+        Dictionary<Guid, ModelProviderVersionRecord> ProviderVersionsById);
+
+    private async Task<ModelCatalogSnapshot> GetModelCatalogAsync(PreviewBatch batch, CancellationToken ct)
+    {
+        if (batch.ModelsTask is not null) return await batch.ModelsTask.ConfigureAwait(false);
+        var scope = _tenant.Current;
+        batch.ModelsTask = LoadModelCatalogAsync(scope, ct);
+        return await batch.ModelsTask.ConfigureAwait(false);
+    }
+
+    private async Task<ModelCatalogSnapshot> LoadModelCatalogAsync(TenantContext scope, CancellationToken ct)
+    {
+        await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var routes = await db.Routes.AsNoTracking()
+            .Where(x => x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.DeletedAt == null)
+            .ToListAsync(ct).ConfigureAwait(false);
+        var routeVersionIds = routes.Select(r => r.CurrentVersionId).Distinct().ToArray();
+        var routeVersions = routeVersionIds.Length == 0
+            ? new Dictionary<Guid, ModelRouteVersionRecord>()
+            : await db.RouteVersions.AsNoTracking().Where(x => routeVersionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct).ConfigureAwait(false);
+        var candidates = routeVersionIds.Length == 0
+            ? new List<ModelRouteCandidateRecord>()
+            : await db.RouteCandidates.AsNoTracking().Where(x => routeVersionIds.Contains(x.RouteVersionId)).OrderBy(x => x.Position).ToListAsync(ct).ConfigureAwait(false);
+        var providers = await db.Providers.AsNoTracking()
+            .Where(x => x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId))
+            .ToDictionaryAsync(x => x.Id, ct).ConfigureAwait(false);
+        var versionIds = providers.Values.Select(p => p.CurrentVersionId).Distinct().ToArray();
+        var providerVersions = versionIds.Length == 0
+            ? new Dictionary<Guid, ModelProviderVersionRecord>()
+            : await db.ProviderVersions.AsNoTracking().Where(x => versionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct).ConfigureAwait(false);
+        return new ModelCatalogSnapshot(
+            routes.GroupBy(r => r.Purpose, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal),
+            routeVersions,
+            candidates.ToLookup(c => c.RouteVersionId),
+            providers,
+            providerVersions);
     }
 
     private static async Task<PreviewBatch> LoadBatchAsync(
@@ -193,7 +300,20 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 version = await FindFirstAsync(db => db.ModeVersions
                     .Where(x => x.Id == modeVersionId
                         && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
-            var strategy = version is null ? null : ReadModeNodeStrategy(version.SnapshotJson, request.NodeKey!);
+            ModelStrategyDto? strategy = null;
+            if (version is not null)
+            {
+                if (batch is not null)
+                {
+                    if (!batch.ParsedModeNodeStrategies.TryGetValue(modeVersionId, out var nodeMap))
+                        batch.ParsedModeNodeStrategies[modeVersionId] = nodeMap = ReadModeNodeStrategies(version.SnapshotJson);
+                    nodeMap.TryGetValue(request.NodeKey!, out strategy);
+                }
+                else
+                {
+                    strategy = ReadModeNodeStrategy(version.SnapshotJson, request.NodeKey!);
+                }
+            }
             Consider("mode_node_override", strategy);
         }
 
@@ -205,7 +325,21 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 version = await FindFirstAsync(db => db.AgentVersions
                     .Where(x => x.Id == agentVersionId
                         && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId), cancellationToken).ConfigureAwait(false);
-            Consider("agent_version", version is null ? null : ReadAgentStrategy(version.SnapshotJson));
+            ModelStrategyDto? agentStrategy = null;
+            if (version is not null)
+            {
+                if (batch is not null)
+                {
+                    if (!batch.ParsedAgentStrategies.TryGetValue(agentVersionId, out var parsedAgentStrategy))
+                        batch.ParsedAgentStrategies[agentVersionId] = parsedAgentStrategy = ReadAgentStrategy(version.SnapshotJson);
+                    agentStrategy = parsedAgentStrategy;
+                }
+                else
+                {
+                    agentStrategy = ReadAgentStrategy(version.SnapshotJson);
+                }
+            }
+            Consider("agent_version", agentStrategy);
         }
         else if (request.AgentDefinitionId is { } agentDefinitionId)
         {
@@ -222,17 +356,17 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         if (chain.Count == 0) chain.Add(new ModelResolutionStepDto { Source = "implicit_inherit", Strategy = selected, Selected = true });
         source = source.Length == 0 ? "implicit_inherit" : source;
 
-        var planKey = JsonSerializer.Serialize(new { selected, source, parent = request.ParentInstanceId is not null });
+        var planKey = PreviewBatch.PlanCacheKey.Create(selected, source, request.ParentInstanceId is not null);
         Task<FrozenModelPlan> planRead;
-        if (batch is null) planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, cancellationToken);
+        if (batch is null) planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, null, cancellationToken);
         else if (!batch.Plans.TryGetValue(planKey, out planRead!))
-            batch.Plans[planKey] = planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, cancellationToken);
+            batch.Plans[planKey] = planRead = FreezeStrategyAsync(selected, source, request.ParentInstanceId is not null, batch, cancellationToken);
         var plan = await planRead.ConfigureAwait(false);
-        var resolutionKey = JsonSerializer.Serialize(new { plan, request.ParentInstanceId });
+        var resolutionKey = new PreviewBatch.ResolutionCacheKey(plan, request.ParentInstanceId);
         Task<IReadOnlyList<ChatResolution>> resolutionRead;
-        if (batch is null) resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, cancellationToken);
+        if (batch is null) resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, null, cancellationToken);
         else if (!batch.Resolutions.TryGetValue(resolutionKey, out resolutionRead!))
-            batch.Resolutions[resolutionKey] = resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, cancellationToken);
+            batch.Resolutions[resolutionKey] = resolutionRead = ResolveInvocationCandidatesAsync(plan, request.ParentInstanceId, batch, cancellationToken);
         var resolutions = await resolutionRead.ConfigureAwait(false);
         var candidates = resolutions.Select(ToPreview).ToArray();
         return new ModelResolutionPreviewDto
@@ -261,6 +395,12 @@ internal sealed class AgentModelResolver : IAgentModelResolver
 
     public async Task<FrozenModelPlan> FreezeAsync(AgentModelFreezeRequest request, CancellationToken cancellationToken = default)
     {
+        var proxyBinding = TryResolveWorkerProxyBinding(request.SessionId);
+        if (proxyBinding is { UseProviderProxy: true })
+        {
+            return BuildPeerProxyFrozenPlan(request.SessionId, proxyBinding.ModelHint, "peer_provider_proxy");
+        }
+
         var strategy = ModelStrategyJson.Parse(request.StrategyJson);
         var source = request.StrategySource;
         if (request.IsConversationRoot)
@@ -290,7 +430,70 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 }
             }
         }
-        return await FreezeStrategyAsync(strategy, source, !request.IsConversationRoot && strategy.Kind == ModelStrategyKinds.Inherit, cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            var frozen = await FreezeStrategyAsync(strategy, source, !request.IsConversationRoot && strategy.Kind == ModelStrategyKinds.Inherit, null, cancellationToken).ConfigureAwait(false);
+            return proxyBinding is not null
+                ? AppendPeerProxyFallback(frozen, request.SessionId, proxyBinding.ModelHint)
+                : frozen;
+        }
+        catch (InvalidDataException) when (proxyBinding is not null)
+        {
+            return BuildPeerProxyFrozenPlan(request.SessionId, proxyBinding.ModelHint, "peer_provider_proxy_fallback");
+        }
+    }
+
+    private PeerProviderProxySessionBinding? TryResolveWorkerProxyBinding(Guid sessionId)
+    {
+        if (sessionId != Guid.Empty && PeerProviderProxyRuntimeRegistry.TryGetBySession(sessionId) is { } direct)
+        {
+            return direct;
+        }
+
+        var hostKey = PeerProviderProxyHostRegistry.ResolveHostPartitionKey(_secrets);
+        var hostEntry = PeerProviderProxyHostRegistry.TryGetWorkerSession(sessionId, hostKey);
+        if (hostEntry is null) return null;
+
+        return new PeerProviderProxySessionBinding(
+            SessionId: sessionId == Guid.Empty ? hostEntry.SessionId.ToString() : sessionId.ToString(),
+            RunId: hostEntry.RunId?.ToString(),
+            DelegationId: hostEntry.DelegationId,
+            ControllerDeviceId: hostEntry.ControllerDeviceId,
+            ProxySessionToken: hostEntry.ProxySessionToken,
+            UseProviderProxy: hostEntry.ForceProviderProxy,
+            ExpiresAtMs: hostEntry.ExpiresAtMs,
+            GatewayLoopbackUrl: hostEntry.GatewayLoopbackUrl,
+            ModelHint: hostEntry.ModelHint);
+    }
+
+    private static FrozenModelPlan BuildPeerProxyFrozenPlan(Guid sessionId, string? modelHint, string source) =>
+        new(
+            ModelStrategyKinds.Fixed,
+            source,
+            [
+                new FrozenModelCandidate(
+                    0,
+                    sessionId,
+                    Guid.Empty,
+                    string.IsNullOrWhiteSpace(modelHint) ? ChatProtocols.PeerProxy : modelHint.Trim(),
+                    ChatProtocols.PeerProxy)
+            ]);
+
+    private static FrozenModelPlan AppendPeerProxyFallback(FrozenModelPlan plan, Guid sessionId, string? modelHint)
+    {
+        if (plan.Candidates.Any(c => ChatProtocols.Normalize(c.Protocol) == ChatProtocols.PeerProxy))
+            return plan;
+
+        var extended = new List<FrozenModelCandidate>(plan.Candidates.Count + 1);
+        extended.AddRange(plan.Candidates);
+        extended.Add(new FrozenModelCandidate(
+            extended.Count,
+            sessionId,
+            Guid.Empty,
+            string.IsNullOrWhiteSpace(modelHint) ? ChatProtocols.PeerProxy : modelHint.Trim(),
+            ChatProtocols.PeerProxy));
+        return plan with { Candidates = extended };
     }
 
     /// <summary>The provider exists in the current scope, is not deleted and is enabled.</summary>
@@ -302,13 +505,37 @@ internal sealed class AgentModelResolver : IAgentModelResolver
             && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId) && x.DeletedAt == null && x.Enabled, ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<ChatResolution>> ResolveInvocationCandidatesAsync(FrozenModelPlan plan, Guid? parentInstanceId, CancellationToken cancellationToken = default)
-        => await ResolveInvocationCandidatesAsync(plan, parentInstanceId, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
+    public Task<IReadOnlyList<ChatResolution>> ResolveInvocationCandidatesAsync(FrozenModelPlan plan, Guid? parentInstanceId, CancellationToken cancellationToken = default) =>
+        ResolveInvocationCandidatesAsync(plan, parentInstanceId, null, cancellationToken);
 
-    private async Task<IReadOnlyList<ChatResolution>> ResolveInvocationCandidatesAsync(
+    private async Task<IReadOnlyList<ChatResolution>> ResolveInvocationCandidatesAsync(FrozenModelPlan plan, Guid? parentInstanceId, PreviewBatch? batch, CancellationToken cancellationToken)
+    {
+        // Resolve first, filter second: the health breaker removes candidates from a chain the frozen plan
+        // already authorized, and never adds one. See ApplyModelHealthAsync for why the all-cooling case
+        // reports a category instead of substituting a model.
+        var chain = await ResolveChainAsync(plan, parentInstanceId, new HashSet<Guid>(), batch, cancellationToken).ConfigureAwait(false);
+        return await ApplyModelHealthAsync(chain, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<ChatResolution>> ApplyModelHealthAsync(
+        IReadOnlyList<ChatResolution> chain,
+        CancellationToken cancellationToken)
+    {
+        // The chain arrives from ResolveChainAsync: every entry in it was already authorized by the frozen
+        // plan, so this filter may only remove. The pool-exhausted entry it can return is produced by the
+        // policy itself (one owner for the rule); see ModelHealthPolicy.ApplyCooling.
+        var keys = ModelHealthPolicy.CoolingKeys(chain);
+        if (keys.Count == 0) return chain;
+
+        var cooling = await _health.LoadCoolingAsync(keys, cancellationToken).ConfigureAwait(false);
+        return ModelHealthPolicy.ApplyCooling(chain, cooling);
+    }
+
+    private async Task<IReadOnlyList<ChatResolution>> ResolveChainAsync(
         FrozenModelPlan plan,
         Guid? parentInstanceId,
         HashSet<Guid> visitedParents,
+        PreviewBatch? batch,
         CancellationToken cancellationToken)
     {
         if (plan.InheritFromParent && parentInstanceId is { } parentId)
@@ -329,7 +556,7 @@ internal sealed class AgentModelResolver : IAgentModelResolver
             if (actual is not null)
             {
                 var inherited = new FrozenModelCandidate(actual.FallbackPosition, actual.ProviderInstanceId, actual.ProviderVersionId, actual.Model, actual.Protocol, actual.RouteId, actual.RouteVersionId);
-                return [await BuildResolutionAsync(inherited, "parent_actual", cancellationToken).ConfigureAwait(false)];
+                return [await BuildResolutionAsync(inherited, "parent_actual", batch, cancellationToken).ConfigureAwait(false)];
             }
 
             await using var instances = await _instances.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
@@ -345,13 +572,13 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 ?? throw new InvalidDataException($"Parent Agent version '{parent.AgentVersionId}' is absent from the frozen run configuration.");
             var parentPlan = parentDefinition.ModelPlan
                 ?? throw new InvalidDataException($"Parent Agent '{parentDefinition.Id}' has no frozen model plan.");
-            var inheritedCandidates = await ResolveInvocationCandidatesAsync(parentPlan, parent.ParentInstanceId, visitedParents, cancellationToken).ConfigureAwait(false);
+            var inheritedCandidates = await ResolveChainAsync(parentPlan, parent.ParentInstanceId, visitedParents, batch, cancellationToken).ConfigureAwait(false);
             return inheritedCandidates.Select(item => WithSource(item, "parent_frozen_plan")).ToArray();
         }
 
         var result = new List<ChatResolution>(plan.Candidates.Count);
         foreach (var candidate in plan.Candidates)
-            result.Add(await BuildResolutionAsync(candidate, plan.StrategySource, cancellationToken).ConfigureAwait(false));
+            result.Add(await BuildResolutionAsync(candidate, plan.StrategySource, batch, cancellationToken).ConfigureAwait(false));
         return result;
     }
 
@@ -393,41 +620,312 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         row.TotalTokens = usage?.TotalTokens;
         row.CompletedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        // Health is updated after the durable invocation row, so a failure in this step loses a count but can
+        // never leave an invocation unattributed. The registry swallows its own failures by contract.
+        // `cancelled` deliberately records nothing: a stopped run is not evidence about the provider.
+        if (status == "succeeded")
+        {
+            await _health.RecordSuccessAsync(row.ProviderInstanceId, row.Model, cancellationToken).ConfigureAwait(false);
+        }
+        else if (status == "failed")
+        {
+            await _health.RecordFailureAsync(row.ProviderInstanceId, row.Model, errorCategory, cancellationToken).ConfigureAwait(false);
+        }
     }
 
-    private async Task<FrozenModelPlan> FreezeStrategyAsync(ModelStrategyDto strategy, string source, bool inheritFromParent, CancellationToken ct)
+    private async Task<FrozenModelPlan> FreezeStrategyAsync(ModelStrategyDto strategy, string source, bool inheritFromParent, PreviewBatch? batch, CancellationToken ct)
     {
         if (strategy.Kind == ModelStrategyKinds.Inherit)
         {
-            var routePlan = await FreezeRouteAsync("chat", ct).ConfigureAwait(false);
+            var routePlan = await FreezeRouteAsync("chat", batch, ct).ConfigureAwait(false);
             return routePlan with { StrategyKind = ModelStrategyKinds.Inherit, StrategySource = source, InheritFromParent = inheritFromParent };
         }
         if (strategy.Kind == ModelStrategyKinds.Route)
         {
-            var route = await FreezeRouteAsync(strategy.RoutePurpose!, ct).ConfigureAwait(false);
+            var route = await FreezeRouteAsync(strategy.RoutePurpose!, batch, ct).ConfigureAwait(false);
             return route with { StrategySource = source };
         }
         if (strategy.Kind == ModelStrategyKinds.Fixed && strategy.ProviderInstanceId is { } providerId)
         {
             var scope = _tenant.Current;
-            await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
-            var provider = await db.Providers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == providerId
-                && x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId)
-                && x.DeletedAt == null, ct).ConfigureAwait(false)
-                ?? throw new InvalidDataException($"Provider '{providerId}' was not found.");
-            var providerVersion = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == provider.CurrentVersionId, ct).ConfigureAwait(false)
-                ?? throw new InvalidDataException($"Provider '{providerId}' has no current version.");
-            var protocol = await ReadProtocolAsync(provider, providerVersion, ct).ConfigureAwait(false);
+            ModelProviderRecord? provider;
+            ModelProviderVersionRecord? providerVersion;
+            if (batch is not null)
+            {
+                var catalog = await GetModelCatalogAsync(batch, ct).ConfigureAwait(false);
+                if (!catalog.ProvidersById.TryGetValue(providerId, out provider) || provider.DeletedAt is not null)
+                    throw new InvalidDataException($"Provider '{providerId}' was not found.");
+                if (!catalog.ProviderVersionsById.TryGetValue(provider.CurrentVersionId, out providerVersion))
+                    throw new InvalidDataException($"Provider '{providerId}' has no current version.");
+            }
+            else
+            {
+                await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+                provider = await db.Providers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == providerId
+                    && x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId)
+                    && x.DeletedAt == null, ct).ConfigureAwait(false)
+                    ?? throw new InvalidDataException($"Provider '{providerId}' was not found.");
+                providerVersion = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == provider.CurrentVersionId, ct).ConfigureAwait(false)
+                    ?? throw new InvalidDataException($"Provider '{providerId}' has no current version.");
+            }
+            var protocol = await ReadProtocolAsync(provider, providerVersion, batch, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(strategy.Model) && !ChatProtocols.IsModelChosenByHarness(protocol))
                 throw new InvalidDataException($"fixed model strategy requires model unless the harness chooses it (protocol '{protocol}').");
             return new FrozenModelPlan(ModelStrategyKinds.Fixed, source,
                 [new FrozenModelCandidate(0, provider.Id, providerVersion.Id, strategy.Model, protocol)]);
         }
+        if (strategy.Kind == ModelStrategyKinds.Auto)
+        {
+            return await FreezeAutoAsync(strategy, source, batch, ct).ConfigureAwait(false);
+        }
         throw new InvalidDataException("Unsupported model strategy.");
     }
 
-    private async Task<FrozenModelPlan> FreezeRouteAsync(string purpose, CancellationToken ct)
+    private async Task<FrozenModelPlan> FreezeAutoAsync(ModelStrategyDto strategy, string source, PreviewBatch? batch, CancellationToken ct)
     {
+        if (_catalog is null)
+            throw new InvalidDataException("Auto model strategy requires IModelProfileCatalogService.");
+
+        var catalog = batch is not null
+            ? await (batch.SanitizedCatalogTask ??= _catalog.GetSanitizedCatalogAsync(includeDisabled: false, ct)).ConfigureAwait(false)
+            : await _catalog.GetSanitizedCatalogAsync(includeDisabled: false, ct).ConfigureAwait(false);
+        if (catalog.Providers.Count == 0)
+            throw new InvalidDataException("No enabled model provider is configured for auto model_strategy.");
+
+        var scope = _tenant.Current;
+        Dictionary<Guid, Guid> providerVersionById;
+        if (batch is not null)
+        {
+            var modelCatalog = await GetModelCatalogAsync(batch, ct).ConfigureAwait(false);
+            providerVersionById = modelCatalog.ProvidersById.Values
+                .Where(x => x.DeletedAt == null && x.Enabled)
+                .ToDictionary(x => x.Id, x => x.CurrentVersionId);
+        }
+        else
+        {
+            await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+            providerVersionById = await db.Providers.AsNoTracking()
+                .Where(x => x.TenantId == scope.TenantId
+                    && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId)
+                    && x.DeletedAt == null && x.Enabled)
+                .ToDictionaryAsync(x => x.Id, x => x.CurrentVersionId, ct).ConfigureAwait(false);
+        }
+
+        var providerById = catalog.Providers.ToDictionary(p => p.Id);
+        var coolingSet = catalog.Health
+            .Where(h => h.IsCooling)
+            .Select(h => (h.ProviderInstanceId, h.Model))
+            .ToHashSet();
+
+        var routeCandidates = new List<(SanitizedProviderCatalogItemDto Provider, string Model, Guid? RouteId, int? RoutePos)>();
+        var chatRoutePositions = new Dictionary<(Guid ProviderId, string Model), int>();
+        var chatRoute = catalog.Routes.FirstOrDefault(r => string.Equals(r.Purpose, "chat", StringComparison.OrdinalIgnoreCase));
+        if (chatRoute is not null)
+        {
+            foreach (var c in chatRoute.Candidates)
+            {
+                if (!string.IsNullOrWhiteSpace(c.Model))
+                    chatRoutePositions.TryAdd((c.ProviderInstanceId, c.Model), c.Position);
+            }
+        }
+
+        var scopedRoute = !string.IsNullOrWhiteSpace(strategy.RoutePurpose)
+            ? catalog.Routes.FirstOrDefault(r => string.Equals(r.Purpose, strategy.RoutePurpose.Trim(), StringComparison.OrdinalIgnoreCase))
+            : null;
+        if (scopedRoute is not null)
+        {
+            foreach (var c in scopedRoute.Candidates.OrderBy(c => c.Position))
+            {
+                if (!providerById.TryGetValue(c.ProviderInstanceId, out var prov)) continue;
+                var model = string.IsNullOrWhiteSpace(c.Model) ? prov.DefaultModel ?? prov.Driver : c.Model.Trim();
+                routeCandidates.Add((prov, model, scopedRoute.Id, c.Position));
+            }
+        }
+        else
+        {
+            var seen = new HashSet<(Guid ProviderId, string Model)>();
+            foreach (var prov in catalog.Providers)
+            {
+                var models = new List<string>();
+                if (!string.IsNullOrWhiteSpace(prov.DefaultModel)) models.Add(prov.DefaultModel.Trim());
+                foreach (var m in prov.Models)
+                {
+                    if (!string.IsNullOrWhiteSpace(m)) models.Add(m.Trim());
+                }
+                if (models.Count == 0)
+                {
+                    foreach (var m in prov.ModelProfiles.Keys)
+                    {
+                        if (!string.IsNullOrWhiteSpace(m)) models.Add(m.Trim());
+                    }
+                }
+                if (models.Count == 0 && ChatProtocols.IsModelChosenByHarness(prov.Protocol))
+                    models.Add(prov.Driver);
+
+                foreach (var model in models)
+                {
+                    if (seen.Add((prov.Id, model)))
+                    {
+                        var pos = chatRoutePositions.TryGetValue((prov.Id, model), out var p) ? p : (int?)null;
+                        routeCandidates.Add((prov, model, null, pos));
+                    }
+                }
+            }
+        }
+
+        var requiredSpecialties = strategy.RequiredSpecialties ?? [];
+        var maxCostRank = CostTierRank(strategy.MaxCostTier);
+
+        var scored = new List<(
+            SanitizedProviderCatalogItemDto Provider,
+            string Model,
+            Guid VersionId,
+            Guid? RouteId,
+            int Usable,
+            int Healthy,
+            int FullSpecialty,
+            int SpecialtyMatches,
+            int TierScore,
+            int CostScore,
+            int RouteBonus,
+            decimal PricePenalty,
+            int RoutePosition)>();
+
+        foreach (var entry in routeCandidates)
+        {
+            if (!providerVersionById.TryGetValue(entry.Provider.Id, out var versionId)) continue;
+            entry.Provider.ModelProfiles.TryGetValue(entry.Model, out var profile);
+
+            if (maxCostRank is { } maxRank && CostTierRank(profile?.CostTier) is { } actualCost && actualCost > maxRank)
+                continue;
+
+            var harnessOwned = ChatProtocols.IsModelChosenByHarness(entry.Provider.Protocol);
+            var usable = (entry.Provider.HasApiKey || harnessOwned) ? 1 : 0;
+            var healthy = coolingSet.Contains((entry.Provider.Id, entry.Model)) ? 0 : 1;
+
+            var specialtyMatches = 0;
+            if (requiredSpecialties.Count > 0 && profile is not null)
+            {
+                foreach (var req in requiredSpecialties)
+                {
+                    if (profile.Specialties.Any(s => string.Equals(s, req, StringComparison.OrdinalIgnoreCase)))
+                        specialtyMatches++;
+                }
+            }
+            var fullSpecialty = (requiredSpecialties.Count == 0 || specialtyMatches == requiredSpecialties.Count) ? 1 : 0;
+
+            var tierScore = ScoreTierMatch(strategy.PreferredTier, profile?.Tier);
+            var costScore = maxCostRank is not null
+                ? (profile?.CostTier is not null ? 2 : 1)
+                : 0;
+            var routeBonus = entry.RoutePos is not null ? 1 : 0;
+            var pricePenalty = (profile?.InputPricePer1M ?? 0m) + (profile?.OutputPricePer1M ?? 0m);
+
+            scored.Add((
+                entry.Provider,
+                entry.Model,
+                versionId,
+                entry.RouteId,
+                usable,
+                healthy,
+                fullSpecialty,
+                specialtyMatches,
+                tierScore,
+                costScore,
+                routeBonus,
+                pricePenalty,
+                entry.RoutePos ?? int.MaxValue));
+        }
+
+        if (scored.Count == 0)
+            throw new InvalidDataException("No enabled model candidate satisfies the auto model_strategy constraints.");
+
+        var ordered = scored
+            .OrderByDescending(x => x.Usable)
+            .ThenByDescending(x => x.Healthy)
+            .ThenByDescending(x => x.FullSpecialty)
+            .ThenByDescending(x => x.SpecialtyMatches)
+            .ThenByDescending(x => x.TierScore)
+            .ThenByDescending(x => x.CostScore)
+            .ThenByDescending(x => x.RouteBonus)
+            .ThenBy(x => x.PricePenalty)
+            .ThenBy(x => x.RoutePosition)
+            .ThenBy(x => x.Provider.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.Model, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.Provider.Id)
+            .ToArray();
+
+        var candidates = new List<FrozenModelCandidate>(ordered.Length);
+        for (var i = 0; i < ordered.Length; i++)
+        {
+            var item = ordered[i];
+            candidates.Add(new FrozenModelCandidate(
+                i,
+                item.Provider.Id,
+                item.VersionId,
+                item.Model,
+                item.Provider.Protocol,
+                item.RouteId,
+                null));
+        }
+        return new FrozenModelPlan(ModelStrategyKinds.Auto, source, candidates);
+    }
+
+    private static int? CostTierRank(string? costTier) => costTier?.Trim().ToLowerInvariant() switch
+    {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        _ => null
+    };
+
+    private static int ScoreTierMatch(string? preferredTier, string? actualTier)
+    {
+        if (string.IsNullOrWhiteSpace(preferredTier) || string.IsNullOrWhiteSpace(actualTier)) return 0;
+        var pref = TierRank(preferredTier);
+        var act = TierRank(actualTier);
+        if (pref is null || act is null) return 0;
+        var diff = Math.Abs(pref.Value - act.Value);
+        return diff switch
+        {
+            0 => 2,
+            1 => 1,
+            _ => 0
+        };
+    }
+
+    private static int? TierRank(string tier) => tier.Trim().ToLowerInvariant() switch
+    {
+        "fast" => 1,
+        "balanced" => 2,
+        "deep" => 3,
+        _ => null
+    };
+
+    private async Task<FrozenModelPlan> FreezeRouteAsync(string purpose, PreviewBatch? batch, CancellationToken ct)
+    {
+        if (batch is not null)
+        {
+            var catalog = await GetModelCatalogAsync(batch, ct).ConfigureAwait(false);
+            if (!catalog.RoutesByPurpose.TryGetValue(purpose, out var cachedRoute))
+                throw new InvalidDataException($"Model route '{purpose}' is not configured.");
+            if (!catalog.RouteVersionsById.TryGetValue(cachedRoute.CurrentVersionId, out var cachedVersion))
+                throw new InvalidDataException($"Model route '{purpose}' has no current version.");
+            var cachedRows = catalog.RouteCandidatesByVersionId[cachedVersion.Id].OrderBy(x => x.Position).ToList();
+            if (cachedRows.Count == 0) throw new InvalidDataException($"Model route '{purpose}' has no candidates.");
+            var cachedCandidates = new List<FrozenModelCandidate>(cachedRows.Count);
+            foreach (var row in cachedRows)
+            {
+                if (!catalog.ProvidersById.TryGetValue(row.ProviderInstanceId, out var prov))
+                    throw new InvalidDataException($"Route '{purpose}' references missing provider '{row.ProviderInstanceId}'.");
+                if (!catalog.ProviderVersionsById.TryGetValue(prov.CurrentVersionId, out var provVersion))
+                    throw new InvalidDataException($"Provider '{prov.Id}' has no current version.");
+                cachedCandidates.Add(new FrozenModelCandidate(row.Position, prov.Id, provVersion.Id, row.Model, await ReadProtocolAsync(prov, provVersion, batch, ct).ConfigureAwait(false), cachedRoute.Id, cachedVersion.Id));
+            }
+            return new FrozenModelPlan(ModelStrategyKinds.Route, "route", cachedCandidates);
+        }
+
         var scope = _tenant.Current;
         await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
         var route = await db.Routes.AsNoTracking().SingleOrDefaultAsync(x => x.Purpose == purpose && x.TenantId == scope.TenantId && x.WorkspaceId == scope.WorkspaceId && x.DeletedAt == null, ct).ConfigureAwait(false)
@@ -444,72 +942,204 @@ internal sealed class AgentModelResolver : IAgentModelResolver
                 ?? throw new InvalidDataException($"Route '{purpose}' references missing provider '{row.ProviderInstanceId}'.");
             var providerVersion = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == provider.CurrentVersionId, ct).ConfigureAwait(false)
                 ?? throw new InvalidDataException($"Provider '{provider.Id}' has no current version.");
-            candidates.Add(new FrozenModelCandidate(row.Position, provider.Id, providerVersion.Id, row.Model, await ReadProtocolAsync(provider, providerVersion, ct).ConfigureAwait(false), route.Id, version.Id));
+            candidates.Add(new FrozenModelCandidate(row.Position, provider.Id, providerVersion.Id, row.Model, await ReadProtocolAsync(provider, providerVersion, null, ct).ConfigureAwait(false), route.Id, version.Id));
         }
         return new FrozenModelPlan(ModelStrategyKinds.Route, "route", candidates);
     }
 
-    private async Task<ChatResolution> BuildResolutionAsync(FrozenModelCandidate candidate, string source, CancellationToken ct)
+    private async Task<ChatResolution> BuildResolutionAsync(FrozenModelCandidate candidate, string source, PreviewBatch? batch, CancellationToken ct)
     {
+        if (ChatProtocols.Normalize(candidate.Protocol) == ChatProtocols.PeerProxy)
+        {
+            var binding = TryResolveWorkerProxyBinding(candidate.ProviderInstanceId);
+            if (binding is null
+                || string.IsNullOrWhiteSpace(binding.ControllerDeviceId)
+                || string.IsNullOrWhiteSpace(binding.ProxySessionToken))
+            {
+                return Unavailable(candidate, source, PeerErrorCodes.PolicyDenied, "Peer provider proxy context is missing, expired, or revoked.");
+            }
+
+            var hostKey = PeerProviderProxyHostRegistry.ResolveHostPartitionKey(_secrets);
+            var proxyModel = !string.IsNullOrWhiteSpace(candidate.Model)
+                ? candidate.Model!.Trim()
+                : !string.IsNullOrWhiteSpace(binding.ModelHint)
+                    ? binding.ModelHint!.Trim()
+                    : ChatProtocols.PeerProxy;
+            var gatewayUrl = PeerProxyModelProvider.ResolveEnvironmentGatewayUrl(
+                binding.GatewayLoopbackUrl ?? PeerProviderProxyHostRegistry.GetHostGatewayLoopbackUrl(hostKey));
+
+            // Security invariant: ApiKey is strictly null; controller credentials NEVER enter worker resolution, memory, SQLite, or SecretStore.
+            return new ChatResolution
+            {
+                IsAvailable = true,
+                BaseUrl = gatewayUrl,
+                ApiKey = null,
+                Model = proxyModel,
+                ModelId = $"peer/{proxyModel}",
+                Protocol = ChatProtocols.PeerProxy,
+                ProxyControllerDeviceId = binding.ControllerDeviceId.Trim(),
+                ProxySessionToken = binding.ProxySessionToken.Trim(),
+                ProxySessionId = binding.SessionId,
+                ProviderInstanceId = candidate.ProviderInstanceId,
+                ProviderVersionId = Guid.Empty,
+                RouteId = candidate.RouteId,
+                RouteVersionId = candidate.RouteVersionId,
+                CandidatePosition = candidate.Position,
+                StrategySource = source,
+                RuntimeBadge = FormatRuntimeBadge(ChatProtocols.PeerProxy, binding.ControllerDeviceId, proxyModel)
+            };
+        }
+
         var scope = _tenant.Current;
-        await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
-        var provider = await db.Providers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderInstanceId
-            && x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId), ct).ConfigureAwait(false);
-        if (provider is null || provider.DeletedAt is not null || !provider.Enabled)
-            return Unavailable(candidate, source, "provider_disabled", "Provider is missing, deleted, or disabled.");
-        var version = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderVersionId && x.ProviderId == provider.Id, ct).ConfigureAwait(false);
+        ModelProviderRecord? provider = null;
+        ModelProviderVersionRecord? version = null;
+        if (batch is not null)
+        {
+            var catalog = await GetModelCatalogAsync(batch, ct).ConfigureAwait(false);
+            catalog.ProvidersById.TryGetValue(candidate.ProviderInstanceId, out provider);
+            if (provider is null)
+            {
+                if (!batch.ExtraProviders.TryGetValue(candidate.ProviderInstanceId, out provider))
+                {
+                    await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+                    provider = await db.Providers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderInstanceId
+                        && x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId), ct).ConfigureAwait(false);
+                    if (provider is not null) batch.ExtraProviders[provider.Id] = provider;
+                }
+            }
+            if (provider is null || provider.DeletedAt is not null || !provider.Enabled)
+                return Unavailable(candidate, source, "provider_disabled", "Provider is missing, deleted, or disabled.");
+            if (!catalog.ProviderVersionsById.TryGetValue(candidate.ProviderVersionId, out version) || version.ProviderId != provider.Id)
+            {
+                if (!batch.ExtraProviderVersions.TryGetValue(candidate.ProviderVersionId, out version) || version.ProviderId != provider.Id)
+                {
+                    await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+                    version = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderVersionId && x.ProviderId == provider.Id, ct).ConfigureAwait(false);
+                    if (version is not null) batch.ExtraProviderVersions[version.Id] = version;
+                }
+            }
+        }
+        else
+        {
+            await using var db = await _models.CreateDbContextAsync(ct).ConfigureAwait(false);
+            provider = await db.Providers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderInstanceId
+                && x.TenantId == scope.TenantId && (x.WorkspaceId == null || x.WorkspaceId == scope.WorkspaceId), ct).ConfigureAwait(false);
+            if (provider is null || provider.DeletedAt is not null || !provider.Enabled)
+                return Unavailable(candidate, source, "provider_disabled", "Provider is missing, deleted, or disabled.");
+            version = await db.ProviderVersions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.ProviderVersionId && x.ProviderId == provider.Id, ct).ConfigureAwait(false);
+        }
         if (version is null) return Unavailable(candidate, source, "provider_version_missing", "Frozen provider version is missing.");
 
         try
         {
-            await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
-            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-            var root = document.RootElement;
-            string? Text(string key) => root.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            var protocol = candidate.Protocol;
-            var processBacked = ChatProtocols.IsProcessTransport(protocol);
-            var harnessOwned = processBacked || protocol == ChatProtocols.OpencodeServe;
-            var model = candidate.Model ?? Text("model");
-            if (string.IsNullOrWhiteSpace(model) && !harnessOwned) return Unavailable(candidate, source, "model_missing", "Model id is missing.");
-            model ??= provider.Driver;
-            string? baseUrl;
-            if (processBacked)
+            JsonDocument document;
+            bool disposeDocument;
+            if (batch is not null)
             {
-                // A process-backed harness is reached by spawning binary_path and talking to its
-                // stdio. Requiring an endpoint here is what silently killed every stdio ACP provider:
-                // the route failed with `endpoint_missing` and named nothing that was actually wrong.
-                if (string.IsNullOrWhiteSpace(Text("binary_path")))
-                    return Unavailable(candidate, source, "binary_missing", $"'{protocol}' runs as a local process and needs binary_path.");
-                baseUrl = null;
+                if (!batch.ProviderDocuments.TryGetValue(version.Id, out var cachedDoc) || cachedDoc is null)
+                {
+                    await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
+                    cachedDoc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+                    batch.ProviderDocuments[version.Id] = cachedDoc;
+                }
+                document = cachedDoc;
+                disposeDocument = false;
             }
             else
             {
-                baseUrl = protocol == ChatProtocols.OpencodeServe ? Text("server_url") : Text("base_url");
-                if (string.IsNullOrWhiteSpace(baseUrl))
-                    return Unavailable(candidate, source, "endpoint_missing", protocol == ChatProtocols.OpencodeServe ? "CLI runtime server_url is missing." : "Provider endpoint is missing.");
+                await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
+                document = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+                disposeDocument = true;
             }
-            string? apiKey = null;
-            if (!harnessOwned)
+            try
             {
-                if (string.IsNullOrWhiteSpace(provider.SecretReference)) return Unavailable(candidate, source, "credential_missing", "Provider credential is not configured.");
-                apiKey = await _secrets.GetAsync(provider.SecretReference, ct).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(apiKey)) return Unavailable(candidate, source, "credential_missing", "Provider credential is not available.");
+                var root = document.RootElement;
+                string? Text(string key) => root.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                var protocol = candidate.Protocol;
+                var processBacked = ChatProtocols.IsProcessTransport(protocol);
+                var harnessOwned = processBacked || protocol == ChatProtocols.OpencodeServe;
+                var model = candidate.Model ?? Text("model");
+                if (string.IsNullOrWhiteSpace(model) && !harnessOwned) return Unavailable(candidate, source, "model_missing", "Model id is missing.");
+                model ??= provider.Driver;
+                string? baseUrl;
+                if (processBacked)
+                {
+                    // A process-backed harness is reached by spawning binary_path and talking to its
+                    // stdio. Requiring an endpoint here is what silently killed every stdio ACP provider:
+                    // the route failed with `endpoint_missing` and named nothing that was actually wrong.
+                    if (string.IsNullOrWhiteSpace(Text("binary_path")))
+                        return Unavailable(candidate, source, "binary_missing", $"'{protocol}' runs as a local process and needs binary_path.");
+                    baseUrl = null;
+                }
+                else
+                {
+                    baseUrl = protocol == ChatProtocols.OpencodeServe ? Text("server_url") : Text("base_url");
+                    if (string.IsNullOrWhiteSpace(baseUrl))
+                        return Unavailable(candidate, source, "endpoint_missing", protocol == ChatProtocols.OpencodeServe ? "CLI runtime server_url is missing." : "Provider endpoint is missing.");
+                }
+                string? apiKey = null;
+                if (!harnessOwned)
+                {
+                    if (string.IsNullOrWhiteSpace(provider.SecretReference)) return Unavailable(candidate, source, "credential_missing", "Provider credential is not configured.");
+                    if (batch is not null)
+                    {
+                        if (!batch.Secrets.TryGetValue(provider.SecretReference, out apiKey))
+                        {
+                            apiKey = await _secrets.GetAsync(provider.SecretReference, ct).ConfigureAwait(false);
+                            batch.Secrets[provider.SecretReference] = apiKey;
+                        }
+                    }
+                    else
+                    {
+                        apiKey = await _secrets.GetAsync(provider.SecretReference, ct).ConfigureAwait(false);
+                    }
+                    if (string.IsNullOrWhiteSpace(apiKey)) return Unavailable(candidate, source, "credential_missing", "Provider credential is not available.");
+                }
+                var imageInput = ModelProfile.ResolveImageInput(root, protocol, model);
+                return new ChatResolution
+                {
+                    IsAvailable = true, BaseUrl = baseUrl, ApiKey = apiKey, Model = model,
+                    Parameters = ModelParameters.ForModel(root, model),
+                    SupportsImageInput = imageInput.Enabled,
+                    MaxImageBytes = imageInput.MaxImageBytes,
+                    MaxImagesPerTurn = imageInput.MaxImagesPerTurn,
+                    ModelId = $"{provider.Driver}/{model}", Protocol = protocol,
+                    ServerUrl = Text("server_url"), BinaryPath = Text("binary_path"), LaunchArgs = Text("launch_args"), HomePath = Text("home_path"),
+                    ProviderInstanceId = provider.Id, ProviderVersionId = version.Id,
+                    RouteId = candidate.RouteId, RouteVersionId = candidate.RouteVersionId,
+                    CandidatePosition = candidate.Position, StrategySource = source,
+                    RuntimeBadge = FormatRuntimeBadge(protocol, provider.Driver, model)
+                };
             }
-            return new ChatResolution
+            finally
             {
-                IsAvailable = true, BaseUrl = baseUrl, ApiKey = apiKey, Model = model,
-                Parameters = ModelParameters.ForModel(root, model),
-                ModelId = $"{provider.Driver}/{model}", Protocol = protocol,
-                ServerUrl = Text("server_url"), BinaryPath = Text("binary_path"), LaunchArgs = Text("launch_args"), HomePath = Text("home_path"),
-                ProviderInstanceId = provider.Id, ProviderVersionId = version.Id,
-                RouteId = candidate.RouteId, RouteVersionId = candidate.RouteVersionId,
-                CandidatePosition = candidate.Position, StrategySource = source
-            };
+                if (disposeDocument) document.Dispose();
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return Unavailable(candidate, source, "provider_configuration_invalid", ex.Message);
         }
+    }
+
+    internal static string FormatRuntimeBadge(string? protocol, string? driver, string? model)
+    {
+        var normalized = ChatProtocols.Normalize(protocol);
+        var harnessLabel = HarnessCatalog.Find(driver)?.DisplayName
+            ?? (!string.IsNullOrWhiteSpace(driver) ? driver.Trim() : model?.Trim() ?? "Harness");
+        var apiLabel = !string.IsNullOrWhiteSpace(model)
+            ? model.Trim()
+            : (!string.IsNullOrWhiteSpace(driver) ? driver.Trim() : "Model");
+
+        return normalized switch
+        {
+            ChatProtocols.Acp => $"ACP · {harnessLabel}",
+            ChatProtocols.HeadlessCli => $"CLI · {harnessLabel}",
+            ChatProtocols.Tui => $"TUI · {harnessLabel}",
+            ChatProtocols.OpencodeServe => $"HTTP · {harnessLabel}",
+            ChatProtocols.PeerProxy => $"Proxy · {harnessLabel}",
+            _ => $"API · {apiLabel}"
+        };
     }
 
     private static ChatResolution Unavailable(FrozenModelCandidate candidate, string source, string code, string message) => new()
@@ -520,35 +1150,56 @@ internal sealed class AgentModelResolver : IAgentModelResolver
         CandidatePosition = candidate.Position, StrategySource = source
     };
 
-    private static ChatResolution WithSource(ChatResolution value, string source) => new()
-    {
-        IsAvailable = value.IsAvailable,
-        BaseUrl = value.BaseUrl,
-        Model = value.Model,
-        Parameters = value.Parameters,
-        ApiKey = value.ApiKey,
-        ModelId = value.ModelId,
-        Protocol = value.Protocol,
-        ServerUrl = value.ServerUrl,
-        Token = value.Token,
-        BinaryPath = value.BinaryPath,
-        LaunchArgs = value.LaunchArgs,
-        HomePath = value.HomePath,
-        Error = value.Error,
-        ProviderInstanceId = value.ProviderInstanceId,
-        ProviderVersionId = value.ProviderVersionId,
-        RouteId = value.RouteId,
-        RouteVersionId = value.RouteVersionId,
-        CandidatePosition = value.CandidatePosition,
-        StrategySource = source
-    };
+    private static ChatResolution WithSource(ChatResolution value, string source) =>
+        value with { StrategySource = source };
 
-    private async Task<string> ReadProtocolAsync(ModelProviderRecord provider, ModelProviderVersionRecord version, CancellationToken ct)
+    private async Task<string> ReadProtocolAsync(ModelProviderRecord provider, ModelProviderVersionRecord version, PreviewBatch? batch, CancellationToken ct)
     {
-        await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        string? Text(string key) => document.RootElement.TryGetProperty(key, out var property) && property.ValueKind == JsonValueKind.String ? property.GetString() : null;
-        return HarnessCatalog.ResolveProtocol(Text("protocol"), provider.Driver, Text("channel"));
+        JsonDocument document;
+        bool disposeDocument;
+        if (batch is not null)
+        {
+            if (!batch.ProviderDocuments.TryGetValue(version.Id, out var cachedDoc) || cachedDoc is null)
+            {
+                await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
+                cachedDoc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+                batch.ProviderDocuments[version.Id] = cachedDoc;
+            }
+            document = cachedDoc;
+            disposeDocument = false;
+        }
+        else
+        {
+            await using var stream = await _content.OpenReadAsync(new ContentReference(version.ContentReference, version.ContentHash, version.ContentLength, "application/json"), ct).ConfigureAwait(false);
+            document = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            disposeDocument = true;
+        }
+        try
+        {
+            string? Text(string key) => document.RootElement.TryGetProperty(key, out var property) && property.ValueKind == JsonValueKind.String ? property.GetString() : null;
+            return HarnessCatalog.ResolveProtocol(Text("protocol"), provider.Driver, Text("channel"));
+        }
+        finally
+        {
+            if (disposeDocument) document.Dispose();
+        }
+    }
+
+    private static IReadOnlyDictionary<string, ModelStrategyDto?> ReadModeNodeStrategies(string? snapshot)
+    {
+        if (string.IsNullOrWhiteSpace(snapshot)) return new Dictionary<string, ModelStrategyDto?>(StringComparer.Ordinal);
+        using var document = JsonDocument.Parse(snapshot);
+        if (!document.RootElement.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+            return new Dictionary<string, ModelStrategyDto?>(StringComparer.Ordinal);
+        var map = new Dictionary<string, ModelStrategyDto?>(StringComparer.Ordinal);
+        foreach (var node in nodes.EnumerateArray())
+        {
+            if (!node.TryGetProperty("node_key", out var key) || key.GetString() is not { } nodeKey) continue;
+            map[nodeKey] = node.TryGetProperty("model_strategy_override", out var strategy) && strategy.ValueKind == JsonValueKind.Object
+                ? ModelStrategyJson.Parse(strategy)
+                : null;
+        }
+        return map;
     }
 
     private static ModelStrategyDto? ReadModeNodeStrategy(string? snapshot, string nodeKey)

@@ -18,25 +18,46 @@ internal sealed class LocalFileContentStore : IContentStore
         if (string.IsNullOrWhiteSpace(request.Kind)) throw new ArgumentException("Content kind is required.", nameof(request));
         using var lease = _leases.Acquire();
 
+        if (request.Content.GetType() == typeof(MemoryStream)
+            && request.Content is MemoryStream memoryStream
+            && memoryStream.TryGetBuffer(out var bufferSegment))
+        {
+            var remaining = bufferSegment.AsSpan((int)memoryStream.Position);
+            var quickHash = Convert.ToHexStringLower(SHA256.HashData(remaining));
+            var quickReference = _paths.ContentReference(request.TenantId, request.WorkspaceId, request.Kind, quickHash);
+            var quickDestination = _paths.ResolveContentReference(quickReference);
+            if (File.Exists(quickDestination))
+            {
+                memoryStream.Position = memoryStream.Length;
+                return new ContentReference(quickReference, quickHash, remaining.Length, request.MediaType);
+            }
+        }
+
         var temporary = _paths.ContentTemporary(request.TenantId, request.WorkspaceId, request.Kind);
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(temporary)!);
             long length = 0;
             string hash;
-            await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.WriteThrough))
+            await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
             using (var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
             {
-                var buffer = new byte[81920];
-                int read;
-                while ((read = await request.Content.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(81920);
+                try
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    sha.AppendData(buffer, 0, read);
-                    length += read;
+                    int read;
+                    while ((read = await request.Content.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                    {
+                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        sha.AppendData(buffer, 0, read);
+                        length += read;
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
                 }
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-                output.Flush(flushToDisk: true);
                 hash = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
             }
             var reference = _paths.ContentReference(request.TenantId, request.WorkspaceId, request.Kind, hash);

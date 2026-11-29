@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <IsPackable>true</IsPackable>
     <RootNamespace>TinadecCore.Skills</RootNamespace>
-    <Description>Skills: agent skills via MAF AgentSkillsProvider, SKILL.md, SEP-2640.</Description>
+    <Description>Skill discovery, selection and governed SKILL.md packages for Tinadec Harness.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,6 +14,10 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.EntityFrameworkCore" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="BuiltinSkills\**\*" LogicalName="builtin-skills/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

@@ -36,6 +36,210 @@ internal static class GraphValidation
     /// <summary>Per-node relationship description file cap (S11).</summary>
     public const int MaxRelationshipBytes = 16 * 1024;
 
+    public static readonly IReadOnlyList<string> ValidOrchestrationTiers =
+    [
+        "solo_dispatch",
+        "free_form",
+        "self_dispatch",
+        "deterministic"
+    ];
+
+    internal static string? NormalizeOrchestrationTier(string? tier)
+    {
+        if (string.IsNullOrWhiteSpace(tier)) return null;
+        var normalized = tier.Trim().ToLowerInvariant();
+        if (string.Equals(normalized, "solo", StringComparison.Ordinal))
+            return "solo_dispatch";
+        if (ValidOrchestrationTiers.Contains(normalized, StringComparer.Ordinal))
+            return normalized;
+        Invalid($"orchestration_tier '{tier}' is not supported; expected one of: {string.Join(", ", ValidOrchestrationTiers)} (or alias 'solo').");
+        return null;
+    }
+
+    internal static string? NormalizeDefaultOptionsJson(JsonElement? options, string context = "mode")
+    {
+        if (options is not { } element || element.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return null;
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            Invalid($"{context} default_options must be a JSON object.");
+            return null;
+        }
+        bool planFirst = false, specEnabled = false, multiAgent = false, bulletinBoard = false, worktree = false;
+        Guid? workflowModeVersionId = null;
+        string? contextStrategy = null;
+        SortedDictionary<string, object?>? contextAdvanced = null;
+        foreach (var prop in element.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "plan_first" or "planFirst":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Invalid($"{context} default_options.{prop.Name} must be a boolean.");
+                    planFirst = prop.Value.GetBoolean();
+                    break;
+                case "spec_enabled" or "specEnabled":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Invalid($"{context} default_options.{prop.Name} must be a boolean.");
+                    specEnabled = prop.Value.GetBoolean();
+                    break;
+                case "multi_agent" or "multiAgent":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Invalid($"{context} default_options.{prop.Name} must be a boolean.");
+                    multiAgent = prop.Value.GetBoolean();
+                    break;
+                case "bulletin_board" or "bulletinBoard":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Invalid($"{context} default_options.{prop.Name} must be a boolean.");
+                    bulletinBoard = prop.Value.GetBoolean();
+                    break;
+                case "worktree":
+                    if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        Invalid($"{context} default_options.{prop.Name} must be a boolean.");
+                    worktree = prop.Value.GetBoolean();
+                    break;
+                case "workflow_mode_version_id" or "workflowModeVersionId":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String || !Guid.TryParse(prop.Value.GetString(), out var parsed) || parsed == Guid.Empty)
+                            Invalid($"{context} default_options.{prop.Name} must be a non-empty guid or null.");
+                        else
+                            workflowModeVersionId = parsed;
+                    }
+                    break;
+                case "context_strategy" or "contextStrategy":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String)
+                            Invalid($"{context} default_options.{prop.Name} must be a string or null.");
+                        var normalizedStrategy = prop.Value.GetString()?.Trim().ToLowerInvariant();
+                        if (normalizedStrategy is not ("direct" or "managed" or "deep_curator"))
+                            Invalid($"{context} default_options.{prop.Name} must be direct, managed, or deep_curator.");
+                        contextStrategy = normalizedStrategy;
+                    }
+                    break;
+                case "context_advanced" or "contextAdvanced":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object)
+                            Invalid($"{context} default_options.{prop.Name} must be a JSON object or null.");
+                        contextAdvanced = NormalizeContextAdvanced(prop.Value, context);
+                    }
+                    break;
+                default:
+                    Invalid($"{context} default_options contains unknown field '{prop.Name}'.");
+                    break;
+            }
+        }
+        var canonical = new SortedDictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["bulletin_board"] = bulletinBoard,
+            ["multi_agent"] = multiAgent,
+            ["plan_first"] = planFirst,
+            ["spec_enabled"] = specEnabled,
+            ["worktree"] = worktree
+        };
+        if (workflowModeVersionId is not null)
+            canonical["workflow_mode_version_id"] = workflowModeVersionId;
+        if (contextStrategy is not null)
+            canonical["context_strategy"] = contextStrategy;
+        if (contextAdvanced is { Count: > 0 })
+            canonical["context_advanced"] = contextAdvanced;
+        return JsonSerializer.Serialize(canonical);
+    }
+
+    private static SortedDictionary<string, object?>? NormalizeContextAdvanced(JsonElement element, string context)
+    {
+        var canonical = new SortedDictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var prop in element.EnumerateObject())
+        {
+            switch (prop.Name)
+            {
+                case "recall_fidelity" or "recallFidelity":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String)
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be a string or null.");
+                        var fidelity = prop.Value.GetString()?.Trim().ToLowerInvariant();
+                        if (fidelity is not ("summary_only" or "balanced" or "verbatim_first"))
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be summary_only, balanced, or verbatim_first.");
+                        canonical["recall_fidelity"] = fidelity;
+                    }
+                    break;
+                case "compaction_trigger_ratio" or "compactionTriggerRatio":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Number
+                            || !prop.Value.TryGetDouble(out var ratio)
+                            || double.IsNaN(ratio) || double.IsInfinity(ratio)
+                            || ratio is < 0.40 or > 0.95)
+                        {
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be a number between 0.40 and 0.95.");
+                        }
+                        else
+                        {
+                            canonical["compaction_trigger_ratio"] = ratio;
+                        }
+                    }
+                    break;
+                case "recent_message_limit" or "recentMessageLimit":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Number
+                            || !prop.Value.TryGetInt32(out var limit)
+                            || limit is < 4 or > 200)
+                        {
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be an integer between 4 and 200.");
+                        }
+                        else
+                        {
+                            canonical["recent_message_limit"] = limit;
+                        }
+                    }
+                    break;
+                case "allow_cross_session_recall" or "allowCrossSessionRecall":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be a boolean or null.");
+                        else
+                            canonical["allow_cross_session_recall"] = prop.Value.GetBoolean();
+                    }
+                    break;
+                case "evolution_mode" or "evolutionMode":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String)
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be a string or null.");
+                        var evolution = prop.Value.GetString()?.Trim().ToLowerInvariant();
+                        if (evolution is not ("auto_evolve" or "candidate_only"))
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be auto_evolve or candidate_only.");
+                        canonical["evolution_mode"] = evolution;
+                    }
+                    break;
+                case "core_markdown_max_tokens" or "coreMarkdownMaxTokens":
+                    if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Number
+                            || !prop.Value.TryGetInt32(out var maxTokens)
+                            || maxTokens is < 256 or > 8000)
+                        {
+                            Invalid($"{context} default_options.context_advanced.{prop.Name} must be an integer between 256 and 8000.");
+                        }
+                        else
+                        {
+                            canonical["core_markdown_max_tokens"] = maxTokens;
+                        }
+                    }
+                    break;
+                default:
+                    Invalid($"{context} default_options.context_advanced contains unknown field '{prop.Name}'.");
+                    break;
+            }
+        }
+        return canonical.Count == 0 ? null : canonical;
+    }
+
     internal sealed record AgentRef(string Key, string Slug, string Layer, IReadOnlyList<string> Capabilities);
 
     internal sealed record NodeRef(string NodeKey, string AgentKey, string Layer, string? Label, JsonElement Config, JsonElement? Relationship);
@@ -89,25 +293,45 @@ internal static class GraphValidation
     }
 
     /// <summary>
-    /// Relationship description file (five fields: duty / inputs_outputs /
-    /// allowed_dispatch_targets / success_criteria / agent_types), capped at
-    /// <see cref="MaxRelationshipBytes"/>. Present-but-incomplete is rejected: the
-    /// file is compiled into the role prompt and drives dispatch validation, so a
-    /// partial file would silently narrow semantics.
-    ///
-    /// An optional sixth field, <c>subscriptions</c>, lists the facts the role wakes on. It is
-    /// checked here, at publish, against <see cref="GovernanceTopics"/>: a misspelled topic would
-    /// otherwise publish cleanly and the role would simply never wake, which is the most
-    /// confusing way for wiring to fail.
+    /// Relationship description file (optional fields: duty / inputs_outputs /
+    /// allowed_dispatch_targets / success_criteria / agent_types / subscriptions),
+    /// capped at <see cref="MaxRelationshipBytes"/>. Individual fields are optional so
+    /// lightweight authored graphs can declare only what they need, while each present
+    /// field is type-checked and <c>subscriptions</c> is validated against
+    /// <see cref="GovernanceTopics"/>.
     /// </summary>
     internal static void ValidateRelationship(string modeKey, string nodeKey, JsonElement relationship)
     {
-        foreach (var field in new[] { "duty", "inputs_outputs", "allowed_dispatch_targets", "success_criteria", "agent_types" })
+        if (relationship.TryGetProperty("duty", out var duty) && duty.ValueKind != JsonValueKind.Null)
         {
-            if (!relationship.TryGetProperty(field, out _))
-                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file is missing the '{field}' field.");
+            if (duty.ValueKind != JsonValueKind.String)
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'duty' must be a string.");
         }
-        if (relationship.TryGetProperty("subscriptions", out var subscriptions))
+        if (relationship.TryGetProperty("inputs_outputs", out var io) && io.ValueKind != JsonValueKind.Null)
+        {
+            if (io.ValueKind is not (JsonValueKind.String or JsonValueKind.Object or JsonValueKind.Array))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'inputs_outputs' must be a string, object, or string array.");
+            if (io.ValueKind == JsonValueKind.Array && io.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'inputs_outputs' array must contain strings only.");
+        }
+        if (relationship.TryGetProperty("success_criteria", out var criteria) && criteria.ValueKind != JsonValueKind.Null)
+        {
+            if (criteria.ValueKind is not (JsonValueKind.String or JsonValueKind.Array))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'success_criteria' must be a string or string array.");
+            if (criteria.ValueKind == JsonValueKind.Array && criteria.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'success_criteria' array must contain strings only.");
+        }
+        if (relationship.TryGetProperty("allowed_dispatch_targets", out var targets) && targets.ValueKind != JsonValueKind.Null)
+        {
+            if (targets.ValueKind != JsonValueKind.Array || targets.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'allowed_dispatch_targets' must be an array of strings.");
+        }
+        if (relationship.TryGetProperty("agent_types", out var agentTypes) && agentTypes.ValueKind != JsonValueKind.Null)
+        {
+            if (agentTypes.ValueKind != JsonValueKind.Array || agentTypes.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String))
+                Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'agent_types' must be an array of strings.");
+        }
+        if (relationship.TryGetProperty("subscriptions", out var subscriptions) && subscriptions.ValueKind != JsonValueKind.Null)
         {
             if (subscriptions.ValueKind != JsonValueKind.Array)
                 Invalid($"mode '{modeKey}' node '{nodeKey}' relationship file 'subscriptions' must be an array of topic names.");

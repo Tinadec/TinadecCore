@@ -23,6 +23,7 @@ public sealed class ToolsModuleRegistrar : IModuleRegistrar
         builder.Services.AddSingleton<IToolSettingsStore, ToolSettingsStore>();
         builder.Services.AddSingleton<IConfigurationDocumentValidator, ToolSettingsDocumentValidator>();
         builder.Services.AddSingleton<IMcpResourceRegistry, McpResourceRegistry>();
+        builder.Services.AddSingleton<IMcpServerService, McpServerService>();
         builder.Services.AddSingleton<IToolConfigurationResolver, ToolConfigurationResolver>();
         builder.Services.AddSingleton<IManagedMcpProgramService, ManagedMcpProgramService>();
         builder.Services.AddSingleton<TinadecToolsProcessManager>();
@@ -54,7 +55,7 @@ public sealed class ToolsModuleRegistrar : IModuleRegistrar
             Dependencies = ["abstractions", "persistence"],
             Capabilities = ["tool_process_management", "tool_registry", "tool_manifest_snapshot", "frozen_tool_catalog", "tool_dispatch", "durable_approval"],
             Language = "C#",
-            MafPrimitives = [],
+            HarnessPrimitives = [],
             RegistrationStatus = ModuleRegistrationStatus.Registered
         });
     }

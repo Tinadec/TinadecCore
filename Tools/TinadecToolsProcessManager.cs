@@ -99,7 +99,7 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
     /// <summary>
     /// Locates the TinadecTools apphost when no explicit path is configured: first
     /// next to the Core host (published or test layout), then inside a repository
-    /// ancestor under TinadecTools/bin/{Debug|Release}/net10.0/.
+    /// ancestor under TinadecTools/bin/{Debug|Release}/{net11.0|net10.0}/.
     /// </summary>
     private static string? ProbeDefaultExecutable()
     {
@@ -112,9 +112,12 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
             var toolsDirectory = Path.Combine(directory.FullName, "TinadecTools");
             if (Directory.Exists(toolsDirectory))
             {
-                foreach (var configuration in new[] { "Debug", "Release" })
+                foreach (var tfm in new[] { "net11.0", "net10.0" })
                 {
-                    candidates.Add(Path.Combine(toolsDirectory, "bin", configuration, "net10.0", executableName));
+                    foreach (var configuration in new[] { "Debug", "Release" })
+                    {
+                        candidates.Add(Path.Combine(toolsDirectory, "bin", configuration, tfm, executableName));
+                    }
                 }
             }
             directory = directory.Parent;
@@ -136,6 +139,41 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default) =>
         CallAsync(workspaceRoot, request, timeout, observer: null, cancellationToken);
+
+    public Task<ToolWireResponseDto> CallForRunAsync(
+        string runId,
+        string workspaceRoot,
+        ToolWireRequestDto request,
+        CancellationToken cancellationToken = default) =>
+        CallAsync(workspaceRoot, request, timeout: null, observer: null, cancellationToken, ResolveOwnedProcessKey(runId));
+
+    /// <summary>
+    /// The live process this run already owns, or null when the run has none (a host restart
+    /// clears the map, and the authoritative terminal sessions live in the Tools child, so they
+    /// are gone with it). Null keeps the ordinary context-hash resolution.
+    /// </summary>
+    internal string? ResolveOwnedProcessKey(string runId)
+    {
+        lock (_stateLock)
+            return _contextRoots.TryGetValue(runId, out var owned)
+                ? owned.FirstOrDefault(key => _processes.TryGetValue(key, out var process) && !process.Process.HasExited)
+                : null;
+    }
+
+    /// <summary>
+    /// The identity of the child a context selects. Only the fields that change the
+    /// child's grant boundary take part; a control call that re-derives a context can
+    /// drift them, which is why terminal control reuses the run's owned key instead.
+    /// </summary>
+    internal static string ComputeProcessKey(string root, ToolExecutionContextDto? context) =>
+        context is null ? root : root + "|" + ToolSettingsSchema.Hash(JsonSerializer.SerializeToElement(new { context.StorageId, context.WorkspaceRoots, context.WorkspaceFiles, context.PrimaryRootId, context.ProjectStorageWrite }));
+
+    /// <summary>Every key the run owns. Terminal control must not add a second one.</summary>
+    internal string[] OwnedProcessKeysForTests(string runId)
+    {
+        lock (_stateLock)
+            return _contextRoots.TryGetValue(runId, out var owned) ? owned.ToArray() : [];
+    }
 
     public Task<ToolWireResponseDto> CallStreamingAsync(
         string workspaceRoot,
@@ -159,8 +197,7 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
         CancellationToken cancellationToken, string? ownedProcessKey = null)
     {
         var root = ResolveRoot(workspaceRoot);
-        var processKey = ownedProcessKey ?? (request.ExecutionContext is { } context
-            ? root + "|" + ToolSettingsSchema.Hash(JsonSerializer.SerializeToElement(new { context.StorageId, context.WorkspaceRoots, context.PrimaryRootId, context.ProjectStorageWrite })) : root);
+        var processKey = ownedProcessKey ?? ComputeProcessKey(root, request.ExecutionContext);
         if (!string.IsNullOrWhiteSpace(request.ExecutionContext?.RunId))
             lock (_stateLock)
             {
@@ -250,18 +287,56 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
         {
             stopped = _processes.Values.ToList();
             _processes.Clear();
+            _writeLocks.Clear();
         }
+        if (stopped.Count == 0) return;
+
+        // Fail pending RPC calls and close every child's stdin simultaneously first so
+        // TinadecTools receives EOF immediately and runs McpRuntime.DisposeAsync() in parallel.
         foreach (var process in stopped)
         {
             process.FailPending("process_exit", "TinadecTools process was shut down by the host.");
             try
             {
-                if (!process.Process.WaitForExit(3000)) process.Process.Kill(entireProcessTree: true);
+                process.StandardInput.Close();
             }
-            catch (InvalidOperationException)
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        await Task.WhenAll(stopped.Select(StopProcessAsync)).ConfigureAwait(false);
+    }
+
+    private static async Task StopProcessAsync(ManagedProcess process)
+    {
+        try
+        {
+            if (!process.Process.HasExited)
             {
-                // Already exited.
+                using var graceCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+                try
+                {
+                    await process.Process.WaitForExitAsync(graceCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    if (!process.Process.HasExited)
+                    {
+                        process.Process.Kill(entireProcessTree: true);
+                    }
+                }
             }
+        }
+        catch (InvalidOperationException)
+        {
+            // Already exited.
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // Process exited concurrently with termination.
+        }
+        finally
+        {
             process.Dispose();
         }
     }
@@ -378,6 +453,7 @@ public sealed class TinadecToolsProcessManager : IToolProcessManager, IToolExecu
             if (_processes.TryGetValue(process.Key, out var current) && ReferenceEquals(current, process))
             {
                 _processes.Remove(process.Key);
+                _writeLocks.Remove(process.Key);
             }
         }
 

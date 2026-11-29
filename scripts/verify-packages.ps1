@@ -9,17 +9,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
+$launcher = Join-Path $PSScriptRoot "dotnet.mjs"
 if (-not $PackageSource) {
     $PackageSource = Join-Path $root "artifacts/packages"
 }
 
 Push-Location $root
 try {
-    # The Android SDK exports Version=V7.24.42SP3 into the environment on some machines.
-    Remove-Item Env:Version -ErrorAction SilentlyContinue
-
     if (-not $SkipPack) {
-        dotnet pack TinadecCore.slnx -c $Configuration -p:Version=$PackageVersion
+        bun $launcher pack TinadecCore.slnx -c $Configuration -p:Version=$PackageVersion
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet pack failed with exit code $LASTEXITCODE."
         }
@@ -27,7 +25,7 @@ try {
 
     $source = (Resolve-Path -LiteralPath $PackageSource).Path
     $packages = @(Get-ChildItem -LiteralPath $source -Filter "TinadecCore.*.$PackageVersion.nupkg")
-    $packable = @(Get-ChildItem -LiteralPath $root -Recurse -File -Include *.csproj, *.fsproj |
+    $packable = @(Get-ChildItem -Path "$root/*/*.*proj" -File |
         Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match '<IsPackable>\s*true\s*</IsPackable>' })
 
     if ($packages.Count -ne $packable.Count) {
@@ -51,15 +49,14 @@ try {
         }
     }
 
-    $consumer = Join-Path ([IO.Path]::GetTempPath()) ("tinadec-consumer-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $consumer | Out-Null
+    $consumer = [IO.Directory]::CreateTempSubdirectory('tinadec-consumer-').FullName
     # Restore into a private package directory. The user's global cache would otherwise serve
     # an older build of the same version after a local re-pack, and the check would pass on
     # bits that are not in $source.
     $previousPackages = $env:NUGET_PACKAGES
     $env:NUGET_PACKAGES = Join-Path $consumer "nuget-packages"
     try {
-        dotnet new web -o $consumer --force | Out-Null
+        bun $launcher new web -f net11.0 -o $consumer --no-restore | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet new web failed with exit code $LASTEXITCODE."
         }
@@ -113,12 +110,12 @@ app.Run();
 
         Push-Location $consumer
         try {
-            dotnet restore
+            bun $launcher restore
             if ($LASTEXITCODE -ne 0) {
                 throw "The consumer restore failed with exit code $LASTEXITCODE."
             }
 
-            dotnet build -c $Configuration --no-restore
+            bun $launcher build -c $Configuration --no-restore
             if ($LASTEXITCODE -ne 0) {
                 throw "The consumer build failed with exit code $LASTEXITCODE."
             }
@@ -127,14 +124,15 @@ app.Run();
             Pop-Location
         }
 
-        $project = Get-ChildItem -LiteralPath $consumer -Filter *.csproj | Select-Object -First 1
-        $assembly = Join-Path $consumer "bin/$Configuration/net10.0/$($project.BaseName).dll"
+        $appHost = Join-Path $consumer "bin/$Configuration/net11.0/$($project.BaseName)"
+        if ($IsWindows) { $appHost += ".exe" }
         $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
         $listener.Start()
         try { $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
         $stdout = Join-Path $consumer "consumer.out"
         $stderr = Join-Path $consumer "consumer.err"
-        $process = Start-Process -FilePath "dotnet" -ArgumentList @("`"$assembly`"", "--urls", "http://127.0.0.1:$port") `
+        $window = if ($IsWindows) { @{ WindowStyle = 'Hidden' } } else { @{} }
+        $process = Start-Process @window -FilePath $appHost -ArgumentList @("--urls", "http://127.0.0.1:$port") `
             -WorkingDirectory $consumer -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         try {
             $healthy = $false
@@ -158,7 +156,9 @@ app.Run();
     }
     finally {
         $env:NUGET_PACKAGES = $previousPackages
-        Remove-Item -LiteralPath $consumer -Recurse -Force -ErrorAction SilentlyContinue
+        $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
+        if ((Split-Path -Parent (Resolve-Path -LiteralPath $consumer).Path) -ne $temp) { throw "Unexpected consumer path: $consumer" }
+        Remove-Item -LiteralPath $consumer -Recurse -Force
     }
 
     Write-Host "Package graph verified: $($packages.Count) packages for $PackageVersion; clean consumer built and answered /api/v1/health."
