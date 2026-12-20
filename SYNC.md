@@ -1,9 +1,9 @@
 # SYNC PROVENANCE
 source_repo: TinadecOffice (github.com/Tinadec/TinadecOffice)
-source_commit: 5ec2709b
-source_commit_full: 5ec2709bee60fab390f85d6c261864491ba06f38
-source_tree: 42b551a01149e358b5e2f328346b3c1d5b93ddcd
-synced_at: 2026-11-29T13:26:50Z
+source_commit: 87154633
+source_commit_full: 8715463321228c847ab55e0074be9722fdbd9739
+source_tree: 2aac669f2ca1e7f8ac0df108ea5466c6970c94fd
+synced_at: 2026-12-20T13:53:00Z
 product: core
 license: MIT
 target_branch: Office
