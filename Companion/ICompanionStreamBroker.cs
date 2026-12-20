@@ -57,6 +57,24 @@ public interface ICompanionStreamBroker
     {
     }
 
+    void PublishTopicUpdated(
+        Guid tenantId,
+        Guid parentConversationId,
+        Guid rootMessageId,
+        Guid topicId,
+        string? topicTitle,
+        int replyCount,
+        IReadOnlyList<object> participantCompanions,
+        string? lastReplyPreview,
+        DateTimeOffset? lastReplyAt,
+        Guid? mirroredMessageId = null)
+    {
+    }
+
+    void PublishRecruitmentEvent(Guid tenantId, object payload)
+    {
+    }
+
     void NotifyActivityCommitted(Guid tenantId);
 
     ICompanionStreamSubscription Subscribe(Guid tenantId);

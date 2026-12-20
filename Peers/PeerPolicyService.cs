@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using TinadecCore.Abstractions.Ports;
+using TinadecCore.Contracts.Dtos;
 using TinadecCore.Persistence;
 
 namespace TinadecCore.Peers;
@@ -52,6 +53,108 @@ public sealed class PeerPolicyService : IPeerPolicyService
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<PeerAccessPolicyDto?> GetPolicyAsync(
+        string controllerDeviceId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(controllerDeviceId)) return null;
+        var normalizedId = controllerDeviceId.Trim();
+        return await SqliteTransientRetry.ReadAsync(async ct =>
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            var activeGrant = await db.Grants.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.ControllerDeviceId == normalizedId && x.RevokedAt == null, ct)
+                .ConfigureAwait(false);
+            if (activeGrant is null) return null;
+
+            var policy = await db.AccessPolicies.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.ControllerDeviceId == normalizedId, ct)
+                .ConfigureAwait(false)
+                ?? CreateDefaultPolicyRecord(normalizedId, activeGrant.GrantedAt);
+            return ToPolicyDto(policy);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<PeerGrantWithPolicyDto> UpsertGrantAsync(
+        PeerUpsertGrantRequestDto request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var controllerId = (request.ControllerDeviceId ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(controllerId))
+            throw new ArgumentException("controller_device_id is required.", nameof(request));
+
+        var transport = (request.Transport ?? PeerConstants.TransportLan).Trim().ToLowerInvariant();
+        if (!PeerConstants.Transports.Contains(transport))
+            throw new ArgumentException("transport must be 'lan', 'relay', or 'denv'.", nameof(request));
+
+        var displayName = string.IsNullOrWhiteSpace(request.DisplayName) ? controllerId : request.DisplayName.Trim();
+        if (displayName.Length > 256) displayName = displayName[..256];
+        var fingerprint = (request.CertificateFingerprint ?? string.Empty).Trim().ToLowerInvariant();
+        if (fingerprint.Length > 64) fingerprint = fingerprint[..64];
+        var accountIdentity = string.IsNullOrWhiteSpace(request.AccountIdentity) ? null : request.AccountIdentity.Trim();
+        var organizationId = string.IsNullOrWhiteSpace(request.OrganizationId) ? null : request.OrganizationId.Trim();
+        var defaultRole = NormalizeRole(request.DefaultRole) ?? "operator";
+        var defaultCompanionMode = NormalizeCompanionMode(request.DefaultCompanionMode) ?? "all";
+        var nowMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        var initialRevision = MintRevision(nowMs);
+
+        var (grant, policy) = await SqliteTransientRetry.WriteInTransactionAsync(async ct =>
+        {
+            await using var db = await _dbFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var tx = await db.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+            var existingGrant = await db.Grants
+                .SingleOrDefaultAsync(x => x.Transport == transport && x.ControllerDeviceId == controllerId && x.RevokedAt == null, ct)
+                .ConfigureAwait(false);
+            if (existingGrant is null)
+            {
+                existingGrant = new PeerGrantRecord
+                {
+                    GrantId = $"grant_{Guid.NewGuid():N}",
+                    ControllerDeviceId = controllerId,
+                    DisplayName = displayName,
+                    Transport = transport,
+                    CertificateFingerprint = fingerprint,
+                    AccountIdentity = accountIdentity,
+                    OrganizationId = organizationId,
+                    GrantedAt = nowMs,
+                    LastControlledAt = nowMs,
+                    RevokedAt = null
+                };
+                db.Grants.Add(existingGrant);
+            }
+            else
+            {
+                existingGrant.DisplayName = displayName;
+                if (!string.IsNullOrWhiteSpace(fingerprint))
+                    existingGrant.CertificateFingerprint = fingerprint;
+                if (accountIdentity is not null)
+                    existingGrant.AccountIdentity = accountIdentity;
+                if (organizationId is not null)
+                    existingGrant.OrganizationId = organizationId;
+                existingGrant.LastControlledAt = nowMs;
+            }
+
+            var existingPolicy = await db.AccessPolicies
+                .SingleOrDefaultAsync(x => x.ControllerDeviceId == controllerId, ct)
+                .ConfigureAwait(false);
+            if (existingPolicy is null)
+            {
+                existingPolicy = CreateDefaultPolicyRecord(controllerId, nowMs, initialRevision);
+                existingPolicy.Role = defaultRole;
+                existingPolicy.CompanionMode = defaultCompanionMode;
+                db.AccessPolicies.Add(existingPolicy);
+            }
+
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+            return (existingGrant, existingPolicy);
+        }, cancellationToken).ConfigureAwait(false);
+
+        return ToGrantWithPolicyDto(grant, policy);
+    }
+
     public async Task<PeerGrantWithPolicyDto> UpdateGrantPolicyAsync(
         string controllerDeviceId,
         PeerUpdateAccessPolicyRequestDto request,
@@ -68,6 +171,9 @@ public sealed class PeerPolicyService : IPeerPolicyService
         var workspaceMode = NormalizeWorkspaceMode(request.WorkspaceMode);
         var workspaceIds = NormalizeWorkspaceIds(workspaceMode, request.WorkspaceIds);
         var workspaceIdsJson = workspaceMode == "all" ? null : JsonSerializer.Serialize(workspaceIds, JsonOptions);
+        var companionMode = NormalizeCompanionMode(request.CompanionMode);
+        var companionIds = NormalizeCompanionIds(companionMode, request.CompanionIds);
+        var companionIdsJson = companionMode == "selected" ? JsonSerializer.Serialize(companionIds, JsonOptions) : "[]";
         var nowMs = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         var nextRevision = MintRevision(nowMs);
 
@@ -87,6 +193,7 @@ public sealed class PeerPolicyService : IPeerPolicyService
 
             if (policyRow is null)
             {
+                var effCompMode = companionMode ?? "all";
                 policyRow = new PeerAccessPolicyRecord
                 {
                     ControllerDeviceId = normalizedControllerId,
@@ -97,6 +204,8 @@ public sealed class PeerPolicyService : IPeerPolicyService
                     SyncAllSessions = request.SyncAllSessions == true ? 1 : 0,
                     AllowAgentDelegation = request.AllowAgentDelegation == true ? 1 : 0,
                     AllowProviderProxy = request.AllowProviderProxy == true ? 1 : 0,
+                    CompanionMode = effCompMode,
+                    CompanionIdsJson = effCompMode == "selected" ? companionIdsJson : "[]",
                     Revision = nextRevision,
                     UpdatedAt = nowMs
                 };
@@ -128,6 +237,21 @@ public sealed class PeerPolicyService : IPeerPolicyService
                     policyRow.AllowAgentDelegation = allowDelegation ? 1 : 0;
                 if (request.AllowProviderProxy is { } allowProxy)
                     policyRow.AllowProviderProxy = allowProxy ? 1 : 0;
+
+                var effectiveCompMode = companionMode ?? (string.IsNullOrWhiteSpace(policyRow.CompanionMode) ? "all" : policyRow.CompanionMode);
+                policyRow.CompanionMode = effectiveCompMode;
+                if (effectiveCompMode != "selected")
+                {
+                    policyRow.CompanionIdsJson = "[]";
+                }
+                else if (request.CompanionIds is not null)
+                {
+                    policyRow.CompanionIdsJson = JsonSerializer.Serialize(NormalizeCompanionIds("selected", request.CompanionIds), JsonOptions);
+                }
+                else if (string.IsNullOrWhiteSpace(policyRow.CompanionIdsJson))
+                {
+                    policyRow.CompanionIdsJson = "[]";
+                }
 
                 policyRow.Revision = nextRevision;
                 policyRow.UpdatedAt = nowMs;
@@ -244,6 +368,36 @@ public sealed class PeerPolicyService : IPeerPolicyService
         }
     }
 
+    /// <summary>
+    /// Evaluates an inbound request for <paramref name="controllerDeviceId"/> against non-overridable
+    /// security invariants (token auth, path traversal, guest zero-visibility) and the trust-first
+    /// permission policy (<see cref="TrustFirstPermissionPolicy"/>).
+    /// </summary>
+    public async Task<PeerTrustEvaluationResult> EvaluateTrustPolicyAsync(
+        string controllerDeviceId,
+        bool hasValidToken,
+        string? authorizedWorkspaceRoot = null,
+        string? requestedPath = null,
+        TrustPermissionPosture? requestedPosture = null,
+        NodeOnboardingPreset? preset = null,
+        bool hasExplicitGuestGrant = false,
+        CancellationToken cancellationToken = default)
+    {
+        var policy = await GetPolicyAsync(controllerDeviceId, cancellationToken).ConfigureAwait(false);
+        var principal = policy is null
+            ? TrustPrincipalKind.ExternalGuest
+            : PeerTrustPolicyEvaluator.MapRoleToPrincipal(policy.Role);
+
+        return PeerTrustPolicyEvaluator.Evaluate(
+            hasValidToken: hasValidToken,
+            authorizedWorkspaceRoot: authorizedWorkspaceRoot,
+            requestedPath: requestedPath,
+            principal: principal,
+            requestedPosture: requestedPosture,
+            preset: preset,
+            hasExplicitGuestGrant: hasExplicitGuestGrant);
+    }
+
     internal string MintRevision(long nowMs) =>
         $"rev_{nowMs}_{Interlocked.Increment(ref _revisionSequence):x4}";
 
@@ -258,6 +412,8 @@ public sealed class PeerPolicyService : IPeerPolicyService
             SyncAllSessions = 0,
             AllowAgentDelegation = 0,
             AllowProviderProxy = 0,
+            CompanionMode = "all",
+            CompanionIdsJson = "[]",
             Revision = revision ?? $"rev_{nowMs}_0001",
             UpdatedAt = nowMs
         };
@@ -270,6 +426,8 @@ public sealed class PeerPolicyService : IPeerPolicyService
             DisplayName = grant.DisplayName,
             Transport = grant.Transport,
             CertificateFingerprint = grant.CertificateFingerprint,
+            AccountIdentity = grant.AccountIdentity,
+            OrganizationId = grant.OrganizationId,
             GrantedAt = grant.GrantedAt,
             LastControlledAt = grant.LastControlledAt,
             RevokedAt = grant.RevokedAt,
@@ -291,6 +449,20 @@ public sealed class PeerPolicyService : IPeerPolicyService
             }
         }
 
+        var companionMode = string.IsNullOrWhiteSpace(record.CompanionMode) ? "all" : record.CompanionMode;
+        IReadOnlyList<string> companionIds = [];
+        if (companionMode == "selected" && !string.IsNullOrWhiteSpace(record.CompanionIdsJson))
+        {
+            try
+            {
+                companionIds = JsonSerializer.Deserialize<string[]>(record.CompanionIdsJson, JsonOptions) ?? [];
+            }
+            catch (JsonException)
+            {
+                companionIds = [];
+            }
+        }
+
         return new PeerAccessPolicyDto
         {
             ControllerDeviceId = record.ControllerDeviceId,
@@ -301,6 +473,8 @@ public sealed class PeerPolicyService : IPeerPolicyService
             SyncAllSessions = record.SyncAllSessions != 0,
             AllowAgentDelegation = record.AllowAgentDelegation != 0,
             AllowProviderProxy = record.AllowProviderProxy != 0,
+            CompanionMode = companionMode,
+            CompanionIds = companionIds,
             Revision = record.Revision,
             UpdatedAt = record.UpdatedAt
         };
@@ -339,6 +513,31 @@ public sealed class PeerPolicyService : IPeerPolicyService
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .Select(id => id.Trim())
             .Distinct(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    private static string? NormalizeCompanionMode(string? mode)
+    {
+        if (mode is null) return null;
+        var normalized = mode.Trim().ToLowerInvariant();
+        if (!PeerConstants.CompanionModes.Contains(normalized))
+        {
+            throw new ArgumentException("companion_mode must be 'all', 'selected', or 'none'.", nameof(mode));
+        }
+        return normalized;
+    }
+
+    private static string[] NormalizeCompanionIds(string? companionMode, IReadOnlyList<string>? companionIds)
+    {
+        if (companionMode is "all" or "none" || companionIds is null)
+        {
+            return [];
+        }
+
+        return companionIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
 }

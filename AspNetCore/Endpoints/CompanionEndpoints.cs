@@ -1,6 +1,10 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using TinadecCore.Abstractions.Ports;
 using TinadecCore.Companion;
+using TinadecCore.Companion.DenvBridge;
+using TinadecCore.Contracts.Dtos;
+using TinadecCore.Runtime.DenvBridge;
 
 namespace TinadecCore.AspNetCore.Endpoints;
 
@@ -14,6 +18,7 @@ public static class CompanionEndpoints
     {
         app.MapGet("/api/v1/companions", ListCompanions);
         app.MapPost("/api/v1/companions", CreateCompanion);
+        app.MapPost("/api/v1/companions/ensure-default", EnsureDefaultCompanion);
         app.MapGet("/api/v1/companions/browser-profiles", ListBrowserProfiles);
         app.MapGet("/api/v1/companions/{companionId:guid}", GetCompanion);
         app.MapPatch("/api/v1/companions/{companionId:guid}", PatchCompanion);
@@ -28,6 +33,17 @@ public static class CompanionEndpoints
 
         app.MapGet("/api/v1/companion-recruitments", ListRecruitments);
         app.MapPost("/api/v1/companion-recruitments/{recruitmentId:guid}/decision", DecideRecruitment);
+
+        // Autonomous recruitment & pull-in events (canonical + /api/v1 aliases)
+        app.MapGet("/api/companions/conversations/{conversationId:guid}/recruitment-events", ListConversationRecruitmentEvents);
+        app.MapPost("/api/companions/recruitment-events/{eventId:guid}/approve", ApproveRecruitmentEvent);
+        app.MapPost("/api/companions/recruitment-events/{eventId:guid}/reject", RejectRecruitmentEvent);
+        app.MapPost("/api/companions/recruitment-events/{eventId:guid}/undo", UndoRecruitmentEvent);
+
+        app.MapGet("/api/v1/companion-conversations/{conversationId:guid}/recruitment-events", ListConversationRecruitmentEvents);
+        app.MapPost("/api/v1/companion-recruitment-events/{eventId:guid}/approve", ApproveRecruitmentEvent);
+        app.MapPost("/api/v1/companion-recruitment-events/{eventId:guid}/reject", RejectRecruitmentEvent);
+        app.MapPost("/api/v1/companion-recruitment-events/{eventId:guid}/undo", UndoRecruitmentEvent);
 
         app.MapGet("/api/v1/companions/{companionId:guid}/memories", ListMemories);
         app.MapPost("/api/v1/companions/{companionId:guid}/memories", CreateMemory);
@@ -70,6 +86,11 @@ public static class CompanionEndpoints
         app.MapDelete("/api/v1/companion-avatars/sdk", DeleteCompanionAvatarSdk);
         app.MapGet("/api/v1/companion-avatars/sdk/{asset}", ServeCompanionAvatarSdkAsset);
 
+        // Custom raster companion avatar images (static prefix before {avatarId:guid}).
+        app.MapPost("/api/v1/companion-avatars/images", UploadCompanionAvatarImage);
+        app.MapGet("/api/v1/companion-avatars/images/{imageId:guid}", ServeCompanionAvatarImage);
+        app.MapDelete("/api/v1/companion-avatars/images/{imageId:guid}", DeleteCompanionAvatarImage);
+
         app.MapGet("/api/v1/companion-avatars", ListCompanionAvatars);
         app.MapPost("/api/v1/companion-avatars/import", ImportCompanionAvatar);
         app.MapGet("/api/v1/companion-avatars/{avatarId:guid}/assets/{**relativePath}", ServeCompanionAvatarAsset);
@@ -77,6 +98,48 @@ public static class CompanionEndpoints
 
         app.MapCompanionConversationEndpoints();
         app.MapCompanionEventEndpoints();
+
+        // TinadecDenv Office Bridge endpoints
+        app.MapGet("/api/companions/denv-bridge/discover", (DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(await mgr.DiscoverAsync(tenant.Current.TenantId, ct).ConfigureAwait(false))));
+        app.MapGet("/api/companions/denv-bridge/bindings", (DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { items = await mgr.ListBindingsAsync(tenant.Current.TenantId, ct).ConfigureAwait(false) })));
+        app.MapPost("/api/companions/denv-bridge/pair", (DenvBridgePairRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Results.Json(new { binding = await mgr.PairAsync(tenant.Current.TenantId, req, ct).ConfigureAwait(false) }, JsonOptions, statusCode: 201)));
+        app.MapPost("/api/companions/denv-bridge/bindings/{bindingId}/reconnect", (string bindingId, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { binding = await mgr.ReconnectAsync(tenant.Current.TenantId, bindingId, ct).ConfigureAwait(false) })));
+        app.MapDelete("/api/companions/denv-bridge/bindings/{bindingId}", (string bindingId, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => await mgr.UnbindAsync(tenant.Current.TenantId, bindingId, ct).ConfigureAwait(false)
+                ? Ok(new { ok = true, binding_id = bindingId })
+                : NotFound("denv_binding_not_found", "Denv bridge binding not found.")));
+        app.MapGet("/api/companions/denv-bridge/companions/{companionId:guid}/sync", (Guid companionId, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { companion_id = companionId, items = await mgr.GetCompanionSyncStatesAsync(tenant.Current.TenantId, companionId, ct).ConfigureAwait(false) })));
+        app.MapPut("/api/companions/denv-bridge/companions/{companionId:guid}/sync/{bindingId}", (Guid companionId, string bindingId, DenvBridgeCompanionSyncUpdateRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { companion_id = companionId, binding_id = bindingId, sync_enabled = await mgr.SetCompanionSyncAsync(tenant.Current.TenantId, companionId, bindingId, req.SyncEnabled, ct).ConfigureAwait(false) })));
+        app.MapPatch("/api/companions/denv-bridge/companions/{companionId:guid}/sync/{bindingId}", (Guid companionId, string bindingId, DenvBridgeCompanionSyncUpdateRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { companion_id = companionId, binding_id = bindingId, sync_enabled = await mgr.SetCompanionSyncAsync(tenant.Current.TenantId, companionId, bindingId, req.SyncEnabled, ct).ConfigureAwait(false) })));
+
+        // Unified Node Bus catalog & local External Agent CLI discovery endpoints
+        app.MapGet("/api/v1/denv-bridge/node-catalog", GetUnifiedNodeCatalog);
+        app.MapGet("/api/companions/denv-bridge/node-catalog", GetUnifiedNodeCatalog);
+        app.MapGet("/api/v1/external-agents", ListExternalAgents);
+        app.MapGet("/api/v1/denv-bridge/external-agents", ListExternalAgents);
+        app.MapPost("/api/v1/external-agents/probe", ProbeExternalAgents);
+        app.MapPost("/api/v1/denv-bridge/external-agents/probe", ProbeExternalAgents);
+
+        // Bidirectional Local Partner Group <-> Denv Channel bridge & opt-in Live2D bundle sync
+        app.MapGet("/api/v1/denv-bridge/channel-bridges", (DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(new { items = await mgr.ListChannelBridgesAsync(tenant.Current.TenantId, ct).ConfigureAwait(false) })));
+        app.MapPost("/api/v1/denv-bridge/channel-bridges", (DenvChannelBridgeCreateRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Results.Json(await mgr.CreateChannelBridgeAsync(tenant.Current.TenantId, req, ct).ConfigureAwait(false), JsonOptions, statusCode: 201)));
+        app.MapDelete("/api/v1/denv-bridge/channel-bridges/{bridgeId}", (string bridgeId, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => await mgr.DeleteChannelBridgeAsync(tenant.Current.TenantId, bridgeId, ct).ConfigureAwait(false)
+                ? Ok(new { ok = true, bridge_id = bridgeId })
+                : NotFound("denv_channel_bridge_not_found", "Denv channel bridge not found.")));
+        app.MapPost("/api/v1/denv-bridge/channel-bridges/messages", (DenvChannelBridgeMessageRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(await mgr.SendChannelBridgeMessageAsync(tenant.Current.TenantId, req, ct).ConfigureAwait(false))));
+        app.MapPost("/api/v1/companions/{companionId:guid}/denv-live2d-sync", (Guid companionId, CompanionLive2dSyncRequest req, DenvBridgeConnectionManager mgr, ITenantContextAccessor tenant, CancellationToken ct) =>
+            Run(async () => Ok(await mgr.SyncCompanionLive2dBundleAsync(tenant.Current.TenantId, companionId, req, ct).ConfigureAwait(false))));
 
         return app;
     }
@@ -108,6 +171,10 @@ public static class CompanionEndpoints
         {
             return Error(error);
         }
+        catch (KeyNotFoundException error)
+        {
+            return NotFound("companion_not_found", error.Message);
+        }
     }
 
     static Task<IResult> ListCompanions(
@@ -125,6 +192,11 @@ public static class CompanionEndpoints
             if (input is null) throw new CompanionException("invalid_request", "A companion body is required.", 400);
             return Ok(await service.CreateAsync(input, cancellationToken).ConfigureAwait(false));
         });
+
+    static Task<IResult> EnsureDefaultCompanion(
+        CompanionService service,
+        CancellationToken cancellationToken = default) =>
+        Run(async () => Ok(await service.EnsureDefaultCompanionAsync(cancellationToken).ConfigureAwait(false)));
 
     static Task<IResult> GetCompanion(
         Guid companionId,
@@ -204,6 +276,87 @@ public static class CompanionEndpoints
             var body = await service.DecideRecruitmentAsync(
                 recruitmentId, IfMatch(request), input.Decision, cancellationToken).ConfigureAwait(false);
             return body is null ? NotFound() : Ok(body);
+        });
+
+    static Task<IResult> ListConversationRecruitmentEvents(
+        Guid conversationId,
+        CompanionRecruitmentService recruitment,
+        CancellationToken cancellationToken = default) =>
+        Run(async () => Ok(await recruitment.ListForConversationAsync(conversationId, cancellationToken).ConfigureAwait(false)));
+
+    static int? OptionalIfMatchInt(HttpRequest request)
+    {
+        var raw = IfMatch(request);
+        return raw >= 0 && raw <= int.MaxValue ? (int)raw : null;
+    }
+
+    static async Task<CompanionRecruitmentDecisionRequest?> ReadOptionalDecisionBodyAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        if (request.ContentLength is > 0 || request.HasJsonContentType())
+        {
+            try
+            {
+                return await request.ReadFromJsonAsync<CompanionRecruitmentDecisionRequest>(JsonOptions, cancellationToken).ConfigureAwait(false);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    static Task<IResult> ApproveRecruitmentEvent(
+        Guid eventId,
+        HttpRequest request,
+        CompanionRecruitmentService recruitment,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var input = await ReadOptionalDecisionBodyAsync(request, cancellationToken).ConfigureAwait(false);
+            var expectedRevision = input?.ExpectedRevision ?? input?.Revision ?? OptionalIfMatchInt(request);
+            var body = await recruitment.ApproveAsync(eventId, expectedRevision, cancellationToken).ConfigureAwait(false);
+            return body is null ? NotFound("recruitment_event_not_found", "Recruitment event not found.") : Ok(body);
+        });
+
+    static Task<IResult> RejectRecruitmentEvent(
+        Guid eventId,
+        HttpRequest request,
+        CompanionRecruitmentService recruitment,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var input = await ReadOptionalDecisionBodyAsync(request, cancellationToken).ConfigureAwait(false);
+            var expectedRevision = input?.ExpectedRevision ?? input?.Revision ?? OptionalIfMatchInt(request);
+            var body = await recruitment.RejectAsync(eventId, expectedRevision, cancellationToken).ConfigureAwait(false);
+            return body is null ? NotFound("recruitment_event_not_found", "Recruitment event not found.") : Ok(body);
+        });
+
+    static Task<IResult> UndoRecruitmentEvent(
+        Guid eventId,
+        HttpRequest request,
+        CompanionRecruitmentService recruitment,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var archiveCompanion = false;
+            int? expectedRevision = null;
+            if (request.ContentLength is > 0 || request.HasJsonContentType())
+            {
+                try
+                {
+                    var input = await request.ReadFromJsonAsync<CompanionRecruitmentUndoRequest>(JsonOptions, cancellationToken).ConfigureAwait(false);
+                    archiveCompanion = input?.ArchiveCompanion ?? false;
+                    expectedRevision = input?.ExpectedRevision ?? input?.Revision;
+                }
+                catch (JsonException)
+                {
+                    // Allow empty or non-JSON body on undo POST.
+                }
+            }
+            expectedRevision ??= OptionalIfMatchInt(request);
+            var body = await recruitment.UndoAsync(eventId, archiveCompanion, expectedRevision, cancellationToken).ConfigureAwait(false);
+            return body is null ? NotFound("recruitment_event_not_found", "Recruitment event not found.") : Ok(body);
         });
 
     static Task<IResult> ListMandates(
@@ -592,6 +745,45 @@ public static class CompanionEndpoints
             return Results.Stream(served.Stream, contentType: served.ContentType);
         });
 
+    static Task<IResult> UploadCompanionAvatarImage(
+        CompanionAvatarImageUploadRequest? input,
+        CompanionAvatarStore store,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            if (input is null || string.IsNullOrWhiteSpace(input.ContentBase64))
+                throw new CompanionException("avatar_image_required", "An avatar image payload is required.", 400);
+            return Ok(await store.UploadImageAsync(input, cancellationToken).ConfigureAwait(false));
+        });
+
+    static Task<IResult> ServeCompanionAvatarImage(
+        Guid imageId,
+        HttpContext context,
+        CompanionAvatarStore store,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var served = await store.OpenImageAsync(imageId, cancellationToken).ConfigureAwait(false);
+            if (served is null)
+                return Results.NotFound(new { code = "companion_avatar_image_not_found", message = "Avatar image not found." });
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            context.Response.Headers.CacheControl = "private, max-age=86400";
+            context.Response.Headers.ETag = served.ETag;
+            return Results.Stream(served.Stream, contentType: served.ContentType);
+        });
+
+    static Task<IResult> DeleteCompanionAvatarImage(
+        Guid imageId,
+        CompanionAvatarStore store,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var deleted = await store.DeleteImageAsync(imageId, cancellationToken).ConfigureAwait(false);
+            return deleted
+                ? Results.NoContent()
+                : Results.Json(new { code = "companion_avatar_image_not_found", message = "Avatar image not found." }, statusCode: 404);
+        });
+
     static Task<IResult> ListCompanionAvatars(
         CompanionAvatarStore store,
         CancellationToken cancellationToken = default) =>
@@ -635,5 +827,130 @@ public static class CompanionEndpoints
             return deleted
                 ? Results.NoContent()
                 : Results.Json(new { code = "companion_avatar_not_found", message = "Companion avatar not found." }, statusCode: 404);
+        });
+
+    // ── Unified Node Bus catalog & local External Agent CLI discovery ──
+
+    static Task<IResult> GetUnifiedNodeCatalog(
+        HttpContext httpContext,
+        string? binding_id = null,
+        string? space_id = null,
+        bool? refresh = null,
+        bool? include_unavailable = null,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var provider = httpContext.RequestServices.GetService<IDenvNodeCatalogProvider>();
+            if (provider is null)
+            {
+                return Ok(new DenvNodeManifestSnapshotDto
+                {
+                    NodeId = $"office:{Environment.MachineName}",
+                    Ring = DenvNodeRings.Office,
+                    UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                });
+            }
+
+            var snapshot = await provider.GetManifestSnapshotAsync(
+                new DenvNodeCatalogQuery
+                {
+                    BindingId = binding_id,
+                    SpaceId = space_id,
+                    ForceRefreshProbe = refresh == true,
+                    IncludeUnavailableExternalAgents = include_unavailable ?? true
+                },
+                cancellationToken).ConfigureAwait(false);
+            return Ok(snapshot);
+        });
+
+    static Task<IResult> ListExternalAgents(
+        HttpContext httpContext,
+        string? workspace_root = null,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var registry = httpContext.RequestServices.GetService<IExternalAgentAdapterRegistry>();
+            if (registry is null)
+                return Ok(new { items = Array.Empty<ExternalAgentProbeResultDto>(), external_agents = Array.Empty<ExternalAgentProbeResultDto>() });
+
+            var probes = await registry.ProbeAllAsync(
+                new ExternalAgentProbeRequestDto
+                {
+                    WorkspaceRoot = workspace_root,
+                    ForceRefresh = false
+                },
+                cancellationToken).ConfigureAwait(false);
+            return Ok(new { items = probes, external_agents = probes });
+        });
+
+    static Task<IResult> ProbeExternalAgents(
+        HttpContext httpContext,
+        CancellationToken cancellationToken = default) =>
+        Run(async () =>
+        {
+            var registry = httpContext.RequestServices.GetService<IExternalAgentAdapterRegistry>();
+            if (registry is null)
+                return Ok(new { items = Array.Empty<ExternalAgentProbeResultDto>(), external_agents = Array.Empty<ExternalAgentProbeResultDto>() });
+
+            var forceRefresh = true;
+            string? workspaceRoot = null;
+            IReadOnlyList<string>? adapterIds = null;
+
+            if (httpContext.Request.ContentLength is > 0 || httpContext.Request.HasJsonContentType())
+            {
+                try
+                {
+                    using var doc = await JsonDocument.ParseAsync(httpContext.Request.Body, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        var root = doc.RootElement;
+                        if ((root.TryGetProperty("refresh", out var rEl) || root.TryGetProperty("force_refresh", out rEl) || root.TryGetProperty("forceRefresh", out rEl))
+                            && rEl.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            forceRefresh = rEl.GetBoolean();
+                        }
+                        if ((root.TryGetProperty("workspace_root", out var wEl) || root.TryGetProperty("workspaceRoot", out wEl))
+                            && wEl.ValueKind == JsonValueKind.String)
+                        {
+                            workspaceRoot = wEl.GetString();
+                        }
+                        if ((root.TryGetProperty("adapter_ids", out var aEl) || root.TryGetProperty("adapterIds", out aEl))
+                            && aEl.ValueKind == JsonValueKind.Array)
+                        {
+                            adapterIds = aEl.EnumerateArray()
+                                .Where(x => x.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(x.GetString()))
+                                .Select(x => x.GetString()!.Trim())
+                                .ToList();
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Treat empty/malformed optional probe body as default refresh=true.
+                }
+            }
+
+            var probes = await registry.ProbeAllAsync(
+                new ExternalAgentProbeRequestDto
+                {
+                    WorkspaceRoot = workspaceRoot,
+                    ForceRefresh = forceRefresh,
+                    AdapterIds = adapterIds
+                },
+                cancellationToken).ConfigureAwait(false);
+
+            if (httpContext.RequestServices.GetService<IDenvNodeCatalogProvider>() is DenvNodeCatalogProvider concreteCatalog)
+            {
+                try
+                {
+                    await concreteCatalog.NotifyCatalogChangedAsync("external_agents_probed", cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort catalog watcher notification.
+                }
+            }
+
+            return Ok(new { items = probes, external_agents = probes });
         });
 }
