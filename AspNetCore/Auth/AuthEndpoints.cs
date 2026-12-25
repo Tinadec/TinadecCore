@@ -1,7 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using TinadecCore.Companion.DenvBridge;
 
 namespace TinadecCore.AspNetCore.Auth;
 
@@ -80,7 +82,7 @@ public static class AuthEndpoints
             context.Response.Headers.RetryAfter = "60";
             return Results.Json(new { code = "too_many_logins", message = ex.Message }, statusCode: 429);
         }
-        var url = await client.BuildAuthorizationUrlAsync(login.State, login.Nonce, redirectUri, ct).ConfigureAwait(false);
+        var url = await client.BuildAuthorizationUrlAsync(login.State, login.Nonce, redirectUri, ct, store.PeekCodeVerifier(login.State)).ConfigureAwait(false);
         return Results.Json(new { authorizeUrl = url, state = login.State });
     }
 
@@ -100,7 +102,7 @@ public static class AuthEndpoints
             context.Response.Headers.RetryAfter = "60";
             return Results.Json(new { code = "too_many_logins", message = ex.Message }, statusCode: 429);
         }
-        var url = await client.BuildAuthorizationUrlAsync(login.State, login.Nonce, redirectUri, ct).ConfigureAwait(false);
+        var url = await client.BuildAuthorizationUrlAsync(login.State, login.Nonce, redirectUri, ct, store.PeekCodeVerifier(login.State)).ConfigureAwait(false);
         return Results.Redirect(url);
     }
 
@@ -122,7 +124,7 @@ public static class AuthEndpoints
             return Results.Json(new { code = "invalid_state", message = "The login attempt has expired or was never started." }, statusCode: 400);
 
         (OidcIdentity Identity, OidcTokenSet Tokens)? result = null;
-        try { result = await client.ExchangeAsync(code, pending.Nonce, pending.RedirectUri, ct).ConfigureAwait(false); }
+        try { result = await client.ExchangeAsync(code, pending.Nonce, pending.RedirectUri, ct, pending.CodeVerifier).ConfigureAwait(false); }
         catch (Exception ex) { logger.LogError(ex, "OIDC authorization-code exchange failed: {Message}", ex.Message); result = null; }
 
         if (result is null)
@@ -140,6 +142,10 @@ public static class AuthEndpoints
         await store.EnsureLoadedAsync().ConfigureAwait(false);
         var session = await store.CreateSessionAsync(result.Value.Identity, result.Value.Tokens).ConfigureAwait(false);
         store.CompleteLogin(state, session);
+        if (context.RequestServices.GetService<DenvBridgeConnectionManager>() is { } denvMgr)
+        {
+            await denvMgr.SetActiveAccountAsync(result.Value.Identity.Subject, options.Value.ClientId, ct).ConfigureAwait(false);
+        }
 
         if (string.Equals(pending.Mode, "web", StringComparison.OrdinalIgnoreCase)
             && TryNormalizeRelativeReturnTo(pending.ReturnTo, out var safeReturnTo))
@@ -174,7 +180,7 @@ public static class AuthEndpoints
 
         var effectiveRedirect = !string.IsNullOrWhiteSpace(body.RedirectUri) ? body.RedirectUri.Trim() : pending.RedirectUri;
         (OidcIdentity Identity, OidcTokenSet Tokens)? result = null;
-        try { result = await client.ExchangeAsync(body.Code, pending.Nonce, effectiveRedirect, ct).ConfigureAwait(false); }
+        try { result = await client.ExchangeAsync(body.Code, pending.Nonce, effectiveRedirect, ct, pending.CodeVerifier).ConfigureAwait(false); }
         catch (Exception ex) { loggerFactory.CreateLogger("TinadecOidc").LogError(ex, "OIDC code exchange failed: {Message}", ex.Message); result = null; }
 
         if (result is null)
@@ -226,6 +232,10 @@ public static class AuthEndpoints
                 .ConfigureAwait(false);
             if (session is null)
                 return Results.Json(new { code = "unauthorized", message = "No active login session." }, statusCode: 401);
+            if (context.RequestServices.GetService<DenvBridgeConnectionManager>() is { } denvMgr)
+            {
+                await denvMgr.SetActiveAccountAsync(session.Identity.Subject, context.RequestServices.GetService<IOptions<TinadecOidcOptions>>()?.Value.ClientId, ct).ConfigureAwait(false);
+            }
             return Results.Ok(new
             {
                 session.Identity.Subject,
@@ -293,6 +303,10 @@ public static class AuthEndpoints
     {
         await store.EnsureLoadedAsync().ConfigureAwait(false);
         await store.RevokeAsync(context.Request.Headers[SessionHeader].ToString()).ConfigureAwait(false);
+        if (context.RequestServices.GetService<DenvBridgeConnectionManager>() is { } denvMgr)
+        {
+            await denvMgr.SetActiveAccountAsync(null, null, context.RequestAborted).ConfigureAwait(false);
+        }
         return Results.NoContent();
     }
 

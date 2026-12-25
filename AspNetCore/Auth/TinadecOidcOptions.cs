@@ -22,8 +22,14 @@ public sealed class TinadecOidcOptions
     /// <summary>Logto application id (Traditional Web client).</summary>
     public string ClientId { get; set; } = "";
 
-    /// <summary>Client secret exchanged server-side for authorization codes.</summary>
+    /// <summary>Client secret exchanged server-side for confidential clients. Leave empty for Native PKCE public clients.</summary>
     public string ClientSecret { get; set; } = "";
+
+    /// <summary>Optional Logto API resource indicator (e.g. <c>https://denv.lincube.top/api</c>) so access tokens are verifiable JWTs accepted by Denv Official Cloud.</summary>
+    public string Resource { get; set; } = "";
+
+    /// <summary>Official Denv hub URL used for network discovery and node pairing tickets (defaults to <c>https://denv.lincube.top</c>).</summary>
+    public string DenvNetworkHubUrl { get; set; } = "https://denv.lincube.top";
 
     /// <summary>Post-login callback URL, always the Gateway origin, e.g. <c>http://127.0.0.1:48730/auth/callback</c>.</summary>
     public string RedirectUri { get; set; } = "";
@@ -41,11 +47,12 @@ public sealed class TinadecOidcOptions
         !string.IsNullOrWhiteSpace(DenvOfficialUrl) &&
         !string.IsNullOrWhiteSpace(RedirectUri);
 
+    public bool IsPublicClient => string.IsNullOrWhiteSpace(ClientSecret);
+
     public bool Enabled =>
         IsDenvOfficialMode ||
         (!string.IsNullOrWhiteSpace(Authority) &&
          !string.IsNullOrWhiteSpace(ClientId) &&
-         !string.IsNullOrWhiteSpace(ClientSecret) &&
          !string.IsNullOrWhiteSpace(RedirectUri));
 
     internal bool IsAllowedIdentity(
