@@ -116,6 +116,29 @@ public sealed class LiveExplainerTests : IAsyncLifetime
             Assert.Equal(signalCode, alert.Code);
             Assert.False(string.IsNullOrWhiteSpace(alert.SuggestedSteerPrompt));
         }
+
+        // Regression: mentioning write_scope in a worker's blocked prose must NOT trigger WORKTREE_GUARD.
+        Assert.Null(LiveExplainerSemanticFolder.ClassifyLifecycleEvent(
+            "worker.blocked", "任务要求与 INSTRUCTIONS.md 冲突，未越界修改 write_scope", null));
+        var realGuard = LiveExplainerSemanticFolder.ClassifyLifecycleEvent(
+            "worktree_guard.blocked", "scope denied", null);
+        Assert.NotNull(realGuard);
+        Assert.Equal(GovernanceSignalCodes.WorktreeGuard, realGuard!.Value.Code);
+
+        // Regression: read_file summaries preserve line ranges so paginated reads don't collide.
+        var page2Exec = readExec with
+        {
+            ParametersJson = JsonSerializer.Serialize(new { filepath = "C:/repo/ledger.go", start_row = 151 }),
+            ResultJson = JsonSerializer.Serialize(new { start_row = 151, end_row = 225, total_lines = 225 })
+        };
+        Assert.Contains("[L151-225/225]", LiveExplainerSemanticFolder.FoldToolExecution(page2Exec).ToolCall.CompactSummary);
+
+        // Regression: large-diff Scout is skipped when semanticWindow has zero observed facts.
+        var largeDiffOnly = new[] { new TouchedFileStatDto { Path = "ledger.go", AddedLines = 145, RemovedLines = 220 } };
+        Assert.Empty(LiveExplainerSemanticFolder.BuildScoutAssignments(largeDiffOnly, [], [], [], 0));
+        var withContext = LiveExplainerSemanticFolder.BuildScoutAssignments(largeDiffOnly, [], [], ["[succeeded] write_file: ledger.go (+145/-220)"], 0);
+        Assert.Single(withContext);
+        Assert.Contains("write_file: ledger.go", withContext[0].FocusPrompt);
     }
 
     [Fact]
@@ -438,6 +461,48 @@ public sealed class LiveExplainerTests : IAsyncLifetime
         Assert.NotNull(replayHttp);
         Assert.Equal("completed", replayHttp!.Status);
         Assert.Equal(persistedFromDb.Headline, replayHttp.Headline);
+    }
+
+    [Fact]
+    public async Task DoneChunkCumulativeUsage_AndDifferentAgentsSameArgs_DoNotTriggerFalseSignals()
+    {
+        using var client = _factory!.CreateClient();
+        var (runId, sessionId, projectId, turnId) = await StartTestRunWithProjectAsync(client);
+        var scope = _factory.Services.GetRequiredService<ITenantContextAccessor>().Current;
+        var toolCoordinator = _factory.Services.GetRequiredService<IToolExecutionCoordinator>();
+        var projection = _factory.Services.GetRequiredService<RunStreamProjection>();
+        var explainer = _factory.Services.GetRequiredService<LiveExplainerService>();
+
+        await client.PutAsJsonAsync("/api/v1/live-digest/settings", new { mode = "off" });
+
+        // Two DIFFERENT agents reading the exact same file hash must NOT trigger SAME_ARGS_RETRY.
+        var taskId = Guid.NewGuid();
+        for (var i = 1; i <= 2; i++)
+        {
+            var prep = await toolCoordinator.PrepareAsync(new ToolExecutionPrepareRequest(
+                scope.TenantId, scope.WorkspaceId, projectId, sessionId, runId, taskId,
+                AgentInstanceId: Guid.NewGuid(),
+                "read_file", "low", MutatesWorkspace: false, RequiresApproval: false,
+                ParametersJson: "{\"filepath\":\"grep.js\"}",
+                ParametersHash: "same-read-hash-diff-agents",
+                ToolCallKey: $"call_diff_agent_{i}",
+                Summary: $"Read {i}"));
+            await toolCoordinator.CompleteAsync(prep.Execution.Id, "{\"success\":true}", toolSuccess: true);
+        }
+
+        // Cumulative billing usage on a "done" chunk (> 128k) must NOT trigger CONTEXT_PRESSURE.
+        projection.Publish(new RunStreamChunk(
+            runId, turnId, null, 50, "done",
+            Usage: new { used_tokens = 156_432, max_tokens = 128_000 },
+            OccurredAt: DateTimeOffset.UtcNow));
+
+        await Task.Delay(80);
+        await explainer.FlushPendingNarrationAsync(runId);
+
+        var snapshot = await client.GetFromJsonAsync<LiveDigestSnapshotDto>($"/api/v1/runs/{runId}/live-digest", LiveDigestJson.Options);
+        Assert.NotNull(snapshot);
+        Assert.DoesNotContain(snapshot!.GovernanceSignals, s => s.Code == GovernanceSignalCodes.ContextPressure);
+        Assert.DoesNotContain(snapshot.GovernanceSignals, s => s.Code == GovernanceSignalCodes.SameArgsRetry);
     }
 
     private async Task<(Guid RunId, Guid SessionId, Guid TurnId)> StartTestRunAsync(HttpClient client)

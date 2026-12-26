@@ -355,7 +355,12 @@ public sealed class LiveExplainerService : IHostedService, IDisposable
                     }
                 }
 
-                if (chunk.Usage is not null && TryExtractUsageTokens(chunk.Usage, out var usedTokens, out var maxTokens))
+                // "done"/"error" chunks carry cumulative run-wide billing usage (checkpoint.ModelUsage),
+                // not single-request context window occupancy.
+                if (!string.Equals(chunk.Kind, "done", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(chunk.Kind, "error", StringComparison.OrdinalIgnoreCase)
+                    && chunk.Usage is not null
+                    && TryExtractUsageTokens(chunk.Usage, out var usedTokens, out var maxTokens))
                 {
                     var pressureTriggered = tracker.UpdateWaterlineLocked(usedTokens, maxTokens, chunk.OccurredAt == default ? DateTimeOffset.UtcNow : chunk.OccurredAt);
                     if (pressureTriggered)
@@ -636,7 +641,7 @@ public sealed class LiveExplainerService : IHostedService, IDisposable
 
                 if (isFirstObservation && !string.IsNullOrWhiteSpace(exec.ParametersHash))
                 {
-                    var argsKey = $"{exec.ToolId}:{exec.ParametersHash}";
+                    var argsKey = $"{exec.AgentInstanceId:N}:{exec.ToolId}:{exec.ParametersHash}";
                     if (string.Equals(tracker.LastToolArgsKey, argsKey, StringComparison.Ordinal))
                     {
                         tracker.ConsecutiveSameArgsCount++;
@@ -868,9 +873,16 @@ public sealed class LiveExplainerService : IHostedService, IDisposable
         }
 
         // L2: On-demand Ephemeral Read-Only Scouts (0-2 max) only for hard/complex slices.
-        // Deduplicate by exact assignment signature so repeated passes do not fire identical scouts.
+        // Skip large-diff scouts on terminal passes (post-answer summary cannot be consumed),
+        // while keeping retry-diagnosis scouts available for post-run audit replay.
         var scoutAssignments = LiveExplainerSemanticFolder.BuildScoutAssignments(
             touchedSnapshot, signalsSnapshot, teammatesSnapshot, semanticWindow, consecutiveFailures);
+        if (isTerminalPass)
+        {
+            scoutAssignments = scoutAssignments
+                .Where(a => !string.Equals(a.ScoutId, "scout-large-diff", StringComparison.Ordinal))
+                .ToArray();
+        }
 
         string? scoutNote = null;
         if (scoutAssignments.Count > 0)
